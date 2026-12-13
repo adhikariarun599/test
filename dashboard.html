@@ -1,13 +1,17 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="ne">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://epalika-api.info-arunadhikari2053.workers.dev; img-src 'self' data: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/ https://fonts.googleapis.com; font-src 'self' data: https://cdnjs.cloudflare.com https://fonts.gstatic.com">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <!-- API address: empty = default (production) Worker; the preview build sets the preview Worker here. -->
+    <meta name="epalika-api-base" content="">
     <title>कार्यकक्ष | स्थानीय तह कार्य सरलीकरण प्रणाली</title>
     <!-- FontAwesome 6 & Bootstrap 5.3 -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="css/epalika-admin.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha512-SnH5WK+bZxgPHs44uWIX+LLJAJ9/2PkPKZ5QiAj6Ta86w+fsb2TkcmfRyVX3pBnMFcV7oQPJkl9QevSCWr3W6A==" crossorigin="anonymous">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+    <link rel="stylesheet" href="css/epalika-admin.css?v=277c1e08">
     <style>
         body {
             background-color: #f1f5f9;
@@ -96,17 +100,18 @@
 
             <!-- Right Actions: User Identity & Logout -->
             <div class="d-flex align-items-center gap-2">
-                <button type="button" class="btn btn-sm btn-outline-primary font-devanagari fw-bold px-3 py-1 d-flex align-items-center gap-1 shadow-sm" data-bs-toggle="modal" data-bs-target="#dash-login-modal" id="btn-header-login" title="लगईन गर्नुहोस्">
+                <button type="button" id="btn-dash-login-open" data-auth="out" class="btn btn-sm btn-outline-primary font-devanagari fw-bold px-3 py-1 d-flex align-items-center gap-1 shadow-sm" data-bs-toggle="modal" data-bs-target="#dash-login-modal" id="btn-header-login" title="लगईन गर्नुहोस्">
                     <i class="fa-solid fa-right-to-bracket"></i>
                     <span>लगईन (Login)</span>
                 </button>
-                <span class="badge bg-light text-dark border font-devanagari px-3 py-2 d-flex align-items-center gap-2">
-                    <i class="fa-solid fa-circle-user text-primary fs-6"></i>
-                    <span id="dash-user-label">स्थानीय तह प्रयोगकर्ता</span>
+                <span id="dash-user-badge" data-auth="in" class="badge bg-light text-dark border font-devanagari px-3 py-2 d-none d-flex align-items-center gap-2">
+                    <i class="fa-solid fa-circle-user text-primary fs-6" aria-hidden="true"></i>
+                    <span id="dash-user-label">अतिथि</span>
+                    <span id="dash-user-role" class="text-muted"></span>
                 </span>
-                <a href="index.html" class="btn btn-sm btn-outline-danger font-devanagari fw-bold px-3 py-1" id="btn-dash-logout">
+                <button type="button" data-auth="in" class="btn btn-sm btn-outline-danger font-devanagari fw-bold px-3 py-1 d-none" id="btn-dash-logout">
                     <i class="fa-solid fa-power-off me-1"></i> बाहिर (Logout)
-                </a>
+                </button>
             </div>
         </div>
     </header>
@@ -117,7 +122,7 @@
         <div class="dash-hero-card">
             <div class="d-flex justify-content-between align-items-center flex-wrap gap-3">
                 <div>
-                    <span class="badge bg-warning text-dark font-devanagari fw-bold px-3 py-1 mb-2">
+                    <span data-auth="in" class="badge bg-warning text-dark font-devanagari fw-bold px-3 py-1 mb-2 d-none">
                         <i class="fa-solid fa-circle-check me-1"></i> सफल लगईन
                     </span>
                     <h2 class="fw-bold font-devanagari mb-1">
@@ -127,33 +132,17 @@
                         डिजिटल स्थानीय शासन पोर्टल • ७५३ स्थानीय तह कार्यक्षेत्र
                     </p>
                 </div>
-                <div>
+                <div class="d-flex flex-wrap gap-2">
+                    <a href="notices.html" class="btn btn-outline-light fw-bold font-devanagari px-3 py-2">
+                        <i class="fa-solid fa-bullhorn me-1" aria-hidden="true"></i> सार्वजनिक सूचना
+                    </a>
                     <a href="index.html" class="btn btn-light text-primary fw-bold font-devanagari px-3 py-2 shadow-sm">
                         <i class="fa-solid fa-arrow-left me-1"></i> पोर्टल गृहपृष्ठमा फर्कनुहोस्
                     </a>
                 </div>
             </div>
         </div>
-
-        <!-- Layout Pending Notice Box (Matches user's request: "aayle naya page ko layout ma dinxu poxi") -->
-        <div class="dash-notice-box">
-            <div class="d-flex align-items-start gap-3">
-                <div class="fs-1 text-primary">
-                    <i class="fa-solid fa-compass-drafting"></i>
-                </div>
-                <div>
-                    <h5 class="fw-bold font-devanagari text-dark mb-1">
-                        📌 नयाँ पेजको लेआउट (Layout) को प्रतीक्षा
-                    </h5>
-                    <p class="font-devanagari text-secondary mb-1">
-                        तपाईंको निर्देशन अनुसार: <em>"Login गरिसकेपछि नयाँ पेजमा जाने मात्र बनाऊ, अहिले नयाँ पेजको लेआउट म दिन्छु पछि, यो जसले पनि Login गर्न मिल्ने हुनुपर्‍यो।"</em>
-                    </p>
-                    <p class="font-devanagari text-dark mb-0 fw-bold">
-                        → तपाईंले नयाँ पेजको लेआउट र आवश्यकताहरू प्रदान गर्नासाथ सोही अनुसार यस कार्यकक्षको नयाँ डिजाइन र मोड्युलहरू तुरुन्त थपिनेछन्।
-                    </p>
-                </div>
-            </div>
-        </div>
+        <div id="dash-offline-note" class="alert alert-warning font-devanagari d-none" role="status">सर्भरसँग सम्पर्क हुन सकेन। तपाईंको Session जाँच गर्न सकिएन।</div>
 
         <!-- Direct Access to Previous 8 Modules of Banganga Municipality -->
         <div class="card shadow-sm border-warning mb-4" style="border-width: 2px;">
@@ -282,17 +271,35 @@
     </footer>
 
     <!-- Bootstrap JS & App Logic -->
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
     <script>
+        /*
+         * dashboard.candidate.html — login/session script (Phase 3, 2026-12-08).
+         * Changes from the live dashboard.html:
+         *  - API address from window.EPALIKA_API_BASE or <meta name="epalika-api-base"> (preview/production), https only
+         *  - logout revokes the token on the server (POST /api/auth/logout) before clearing the tab session
+         *  - the username is no longer put into the URL when opening the internal workspace
+         *  - only a 401 from /api/auth/me ends the session; a network failure keeps it and says so
+         *  - login button / user badge / logout / "logged in" badge follow the real session state
+         *  - requests time out; double submission is blocked; the password field is always cleared
+         *  - no inline event handlers (CSP-friendly); token only in sessionStorage (per tab)
+         */
         (function () {
             'use strict';
 
-            var API_BASE = 'https://epalika-api.info-arunadhikari2053.workers.dev';
+            var DEFAULT_API_BASE = 'https://epalika-api.info-arunadhikari2053.workers.dev';
             var TOKEN_KEY = 'epalika_jwt_token';
+            var REQUEST_TIMEOUT_MS = 15000;
+            var busy = false;
+
+            function apiBase() {
+                var meta = document.querySelector('meta[name="epalika-api-base"]');
+                var v = String(window.EPALIKA_API_BASE || (meta && meta.getAttribute('content')) || '').trim().replace(/\/+$/, '');
+                return /^https:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/.test(v) ? v : DEFAULT_API_BASE;
+            }
 
             function getToken() {
-                try { return sessionStorage.getItem(TOKEN_KEY); }
-                catch (error) { return null; }
+                try { return sessionStorage.getItem(TOKEN_KEY); } catch (e) { return null; }
             }
 
             function clearSession() {
@@ -301,58 +308,85 @@
                     sessionStorage.removeItem('active_session');
                     sessionStorage.removeItem('auth_user_code');
                     localStorage.removeItem('currentUserCode');
-                } catch (error) {
-                    console.warn('Session cleanup failed:', error);
+                    localStorage.removeItem('epalika_current_user');
+                    localStorage.removeItem('epalika_auth');
+                } catch (e) { /* storage blocked */ }
+            }
+
+            async function api(method, path, body, token) {
+                var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                var timer = controller ? setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS) : null;
+                var headers = { 'Accept': 'application/json' };
+                if (token) headers['Authorization'] = 'Bearer ' + token;
+                if (body !== undefined) headers['Content-Type'] = 'application/json';
+                try {
+                    var res = await fetch(apiBase() + path, {
+                        method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body),
+                        credentials: 'omit', cache: 'no-store', signal: controller ? controller.signal : undefined
+                    });
+                    var data = await res.json().catch(function () { return {}; });
+                    return { status: res.status, ok: res.ok, data: data || {} };
+                } finally {
+                    if (timer) clearTimeout(timer);
                 }
             }
 
+            function setText(id, text) { var el = document.getElementById(id); if (el) el.textContent = text; }
+
             function showLoginMessage(message, type) {
-                var alertEl = document.getElementById('dash-login-alert');
-                if (!alertEl) return;
-                alertEl.className = 'mt-3 small font-devanagari alert alert-' +
-                    (type || 'danger') + ' py-2 px-3 d-flex align-items-center gap-2';
-                alertEl.textContent = message;
-                alertEl.classList.remove('d-none');
+                var el = document.getElementById('dash-login-alert');
+                if (!el) return;
+                el.className = 'mt-3 small font-devanagari alert alert-' + (type || 'danger') + ' py-2 px-3 d-flex align-items-center gap-2';
+                el.setAttribute('role', type === 'danger' || type === 'warning' ? 'alert' : 'status');
+                el.textContent = message;
+                el.classList.remove('d-none');
             }
 
             function setBusy(isBusy) {
+                busy = isBusy;
                 var button = document.getElementById('btn-dash-login-submit');
                 if (!button) return;
                 button.disabled = isBusy;
-                button.innerHTML = isBusy
-                    ? '<i class="fa-solid fa-spinner fa-spin me-1"></i> प्रमाणीकरण हुँदैछ...'
-                    : '<i class="fa-solid fa-arrow-right-to-bracket me-1"></i> लगईन (Login)';
+                button.setAttribute('aria-busy', isBusy ? 'true' : 'false');
+                var label = button.querySelector('.btn-label');
+                if (label) label.textContent = isBusy ? 'प्रमाणीकरण हुँदैछ...' : 'लगईन (Login)';
             }
 
-            function goToInternal(username) {
-                window.location.href = 'index.html?view=banganga_internal&user=' +
-                    encodeURIComponent(username || '');
+            /** Show/hide everything marked data-auth="in" / "out" for the current session state. */
+            function setSignedIn(user) {
+                document.querySelectorAll('[data-auth="in"]').forEach(function (el) { el.classList.toggle('d-none', !user); });
+                document.querySelectorAll('[data-auth="out"]').forEach(function (el) { el.classList.toggle('d-none', !!user); });
+                setText('dash-user-label', user ? (user.fullName || user.username || 'प्रमाणित प्रयोगकर्ता') : 'अतिथि');
+                setText('dash-user-role', user ? (user.roleLabel || user.role || '') : '');
+                document.body.setAttribute('data-session', user ? 'signed-in' : 'signed-out');
             }
 
+            function navigate(url) { window.location.assign(url); }
+            function goToInternal() { ePalikaDashboard.navigate('index.html?view=banganga_internal'); }
+
+            /** Returns { state: 'ok', user } | { state: 'none' } | { state: 'unreachable' }. */
             async function verifySession() {
                 var token = getToken();
-                if (!token) return null;
-                try {
-                    var response = await fetch(API_BASE + '/api/auth/me', {
-                        method: 'GET',
-                        headers: { 'Authorization': 'Bearer ' + token }
-                    });
-                    var data = await response.json().catch(function () { return {}; });
-                    if (!response.ok || !data.success || !data.user) {
-                        clearSession();
-                        return null;
-                    }
-                    var user = data.user;
-                    var label = document.getElementById('dash-user-label');
-                    if (label) label.textContent = user.fullName || user.username || 'प्रमाणित प्रयोगकर्ता';
-                    return user;
-                } catch (error) {
-                    console.warn('Server session verification failed:', error);
-                    return null;
+                if (!token) { setSignedIn(null); return { state: 'none' }; }
+                var r;
+                try { r = await api('GET', '/api/auth/me', undefined, token); }
+                catch (e) {
+                    setSignedIn(null);
+                    var off = document.getElementById('dash-offline-note');
+                    if (off) off.classList.remove('d-none');
+                    return { state: 'unreachable' };
                 }
+                if (r.status === 401 || (r.ok && (!r.data.success || !r.data.user))) {
+                    clearSession(); setSignedIn(null); return { state: 'none' };
+                }
+                if (!r.ok) { setSignedIn(null); return { state: 'unreachable' }; }
+                setSignedIn(r.data.user);
+                return { state: 'ok', user: r.data.user };
             }
 
-            window.submitDashUserLogin = async function () {
+            async function submitLogin(event) {
+                if (event) event.preventDefault();
+                if (busy) return;
                 var codeInp = document.getElementById('dash-login-code');
                 var passInp = document.getElementById('dash-login-pass');
                 var username = codeInp ? codeInp.value.trim() : '';
@@ -361,91 +395,85 @@
                     showLoginMessage('कृपया Username र Password दुवै प्रविष्ट गर्नुहोस्।', 'warning');
                     return;
                 }
-
                 setBusy(true);
-                var alertEl = document.getElementById('dash-login-alert');
-                if (alertEl) {
-                    alertEl.className = 'mt-3 small font-devanagari alert alert-info py-2 px-3';
-                    alertEl.textContent = 'सर्भरबाट प्रमाणीकरण हुँदैछ...';
-                    alertEl.classList.remove('d-none');
-                }
-
+                showLoginMessage('सर्भरबाट प्रमाणीकरण हुँदैछ...', 'info');
                 try {
-                    var response = await fetch(API_BASE + '/api/auth/login', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ username: username, password: password })
-                    });
-                    var data = await response.json().catch(function () { return {}; });
-                    if (!response.ok || !data.success || !data.token || !data.user) {
-                        showLoginMessage(data.message || 'Username वा Password मिलेन। पुनः प्रयास गर्नुहोस्।', 'danger');
+                    var r = await api('POST', '/api/auth/login', { username: username, password: password });
+                    if (passInp) passInp.value = '';
+                    if (!r.ok || !r.data.success || !r.data.token || !r.data.user) {
+                        var msg = r.status === 429
+                            ? (r.data.message || 'धेरै पटक गलत प्रयास भयो। केही समयपछि पुनः प्रयास गर्नुहोस्।')
+                            : (r.data.message && r.data.message !== 'Invalid username or password' ? r.data.message : 'Username वा Password मिलेन। पुनः प्रयास गर्नुहोस्।');
+                        showLoginMessage(msg, 'danger');
                         return;
                     }
-                    try {
-                        sessionStorage.setItem(TOKEN_KEY, data.token);
-                        sessionStorage.setItem('auth_user_code', data.user.username || username);
-                    } catch (storageError) {
-                        showLoginMessage('सुरक्षित Session राख्न सकिएन। Browser settings जाँच गर्नुहोस्।', 'danger');
-                        return;
-                    }
+                    try { sessionStorage.setItem(TOKEN_KEY, r.data.token); }
+                    catch (e) { showLoginMessage('सुरक्षित Session राख्न सकिएन। Browser settings जाँच गर्नुहोस्।', 'danger'); return; }
+                    setSignedIn(r.data.user);
                     showLoginMessage('प्रमाणीकरण सफल भयो। कार्यकक्ष खोलिँदैछ...', 'success');
-                    goToInternal(data.user.username || username);
-                } catch (error) {
-                    console.error('Login request failed:', error);
+                    goToInternal();
+                } catch (e) {
+                    if (passInp) passInp.value = '';
                     showLoginMessage('सर्भरसँग सम्पर्क हुन सकेन। इन्टरनेट वा API सेवा जाँच गर्नुहोस्।', 'danger');
                 } finally {
                     setBusy(false);
                 }
-            };
+            }
 
-            document.addEventListener('DOMContentLoaded', async function () {
+            async function logout(event) {
+                if (event) event.preventDefault();
+                var token = getToken();
+                if (token) {
+                    try { await api('POST', '/api/auth/logout', undefined, token); } catch (e) { /* still clear locally */ }
+                }
+                clearSession();
+                setSignedIn(null);
+                ePalikaDashboard.navigate('index.html');
+            }
+
+            async function openInternal(event) {
+                if (event) event.preventDefault();
+                var s = await verifySession();
+                if (s.state === 'ok') { goToInternal(); return; }
+                var modalElement = document.getElementById('dash-login-modal');
+                if (modalElement && window.bootstrap) window.bootstrap.Modal.getOrCreateInstance(modalElement).show();
+                if (s.state === 'unreachable') showLoginMessage('सर्भरसँग सम्पर्क हुन सकेन। केही समयपछि पुनः प्रयास गर्नुहोस्।', 'warning');
+            }
+
+            function fillPalikaNames() {
                 var palikaName = localStorage.getItem('selected_palika_name') || 'बाणगंगा नगरपालिका, कपिलवस्तु';
                 var districtName = localStorage.getItem('selected_district_name') || '';
-                if (palikaName && palikaName.indexOf(',') !== -1) {
-                    var dPart = palikaName.split(',')[1].trim();
-                    if (dPart) districtName = dPart;
-                }
+                if (palikaName.indexOf(',') !== -1) { var d = palikaName.split(',')[1].trim(); if (d) districtName = d; }
                 if (!districtName) districtName = 'कपिलवस्तु';
                 var provinceName = localStorage.getItem('selected_province_name') || 'लुम्बिनी प्रदेश';
                 if (provinceName.indexOf('नेपाल') === -1) provinceName += ' नेपाल';
-
-                var elPalika = document.getElementById('dash-palika-name');
-                var elHeroPalika = document.getElementById('dash-hero-palika');
-                var elProvince = document.getElementById('dash-province-name');
-                var elInternalPalika = document.getElementById('dash-internal-palika-name');
-                if (elPalika) elPalika.textContent = palikaName;
-                if (elHeroPalika) elHeroPalika.textContent = palikaName;
-                if (elProvince) elProvince.textContent = 'जिल्ला: ' + districtName + ' • ' + provinceName;
-                if (elInternalPalika) elInternalPalika.textContent = palikaName;
+                setText('dash-palika-name', palikaName);
+                setText('dash-hero-palika', palikaName);
+                setText('dash-province-name', 'जिल्ला: ' + districtName + ' • ' + provinceName);
+                setText('dash-internal-palika-name', palikaName);
                 document.title = palikaName + ' | स्थानीय तह कार्य सरलीकरण प्रणाली';
+            }
 
+            async function init() {
+                fillPalikaNames();
+                var form = document.getElementById('dash-modal-login-form');
+                if (form) form.addEventListener('submit', submitLogin);
                 var loginModal = document.getElementById('dash-login-modal');
-                if (loginModal) {
-                    loginModal.addEventListener('shown.bs.modal', function () {
-                        var input = document.getElementById('dash-login-code');
-                        if (input) input.focus();
-                    });
-                }
-
-                document.querySelectorAll('a[href*="view=banganga_internal"]').forEach(function (link) {
-                    link.addEventListener('click', async function (event) {
-                        event.preventDefault();
-                        var user = await verifySession();
-                        if (user) {
-                            goToInternal(user.username || '');
-                            return;
-                        }
-                        var modalElement = document.getElementById('dash-login-modal');
-                        if (modalElement && window.bootstrap) {
-                            window.bootstrap.Modal.getOrCreateInstance(modalElement).show();
-                        }
-                    });
+                if (loginModal) loginModal.addEventListener('shown.bs.modal', function () {
+                    var input = document.getElementById('dash-login-code'); if (input) input.focus();
                 });
-
+                document.querySelectorAll('a[href*="view=banganga_internal"]').forEach(function (link) {
+                    link.addEventListener('click', openInternal);
+                });
                 var btnLogout = document.getElementById('btn-dash-logout');
-                if (btnLogout) btnLogout.addEventListener('click', clearSession);
+                if (btnLogout) btnLogout.addEventListener('click', logout);
+                window.addEventListener('pageshow', function (e) { if (e.persisted) verifySession(); });
                 await verifySession();
-            });
+            }
+
+            window.ePalikaDashboard = { navigate: navigate, verifySession: verifySession, submitLogin: submitLogin, logout: logout, apiBase: apiBase };
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+            else init();
         })();
     </script>
     <!-- Compact Login Modal (Opens only when clicking 'Login') -->
@@ -463,28 +491,28 @@
                     <p class="small text-muted mb-3">
                         आफ्नो प्रयोगकर्ता कोड (User ID) र पासवर्ड प्रविष्टि गरी प्रणालीमा प्रवेश गर्नुहोस्।
                     </p>
-                    <form id="dash-modal-login-form" onsubmit="event.preventDefault(); window.submitDashUserLogin();">
+                    <form id="dash-modal-login-form" novalidate>
                         <div class="mb-3">
                             <label for="dash-login-code" class="form-label fw-bold small text-dark mb-1">
                                 <i class="fa-solid fa-id-badge text-primary me-1"></i> प्रयोगकर्ता कोड (User ID):
                             </label>
-                            <input type="text" class="form-control" id="dash-login-code" placeholder="Username" autocomplete="username" style="height: 42px; font-weight: 600;" required autofocus>
+                            <input type="text" class="form-control" id="dash-login-code" maxlength="100" autocapitalize="none" spellcheck="false" placeholder="Username" autocomplete="username" style="height: 42px; font-weight: 600;" required autofocus>
                         </div>
                         <div class="mb-3">
                             <label for="dash-login-pass" class="form-label fw-bold small text-dark mb-1">
                                 <i class="fa-solid fa-key text-primary me-1"></i> पासवर्ड (Password):
                             </label>
-                            <input type="password" class="form-control" id="dash-login-pass" placeholder="Password" autocomplete="current-password" style="height: 42px;" required>
+                            <input type="password" class="form-control" id="dash-login-pass" maxlength="200" placeholder="Password" autocomplete="current-password" style="height: 42px;" required>
                         </div>
                         <div class="d-grid pt-1">
                             <button type="submit" class="btn btn-primary fw-bold py-2 shadow-sm" id="btn-dash-login-submit">
-                                <i class="fa-solid fa-arrow-right-to-bracket me-1"></i> लगईन (Login)
+                                <i class="fa-solid fa-arrow-right-to-bracket me-1"></i> <span class="btn-label">लगईन (Login)</span>
                             </button>
                         </div>
                     </form>
 
                     <!-- Alert inside modal -->
-                    <div id="dash-login-alert" class="mt-3 small font-devanagari d-none"></div>
+                    <div id="dash-login-alert" class="mt-3 small font-devanagari d-none" aria-live="polite"></div>
                 </div>
             </div>
         </div>

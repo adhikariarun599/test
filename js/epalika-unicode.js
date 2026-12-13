@@ -143,6 +143,15 @@
         'ravindra': 'रविन्द्र',
         'rabindra': 'रविन्द्र',
         'rishi': 'ऋषि',
+        'ritu': 'ऋतु',
+        'riddhi': 'ऋद्धि',
+        'rin': 'ऋण',
+        'rita': 'रिता',
+        'rina': 'रिना',
+        'rima': 'रिमा',
+        'riya': 'रिया',
+        'gauri': 'गौरी',
+        'karmachari': 'कर्मचारी',
         'rohit': 'रोहित',
         'sachin': 'सचिन',
         'samir': 'समीर',
@@ -376,7 +385,8 @@
             // Check Vowels
             let matchedVowel = null;
             let vowelLen = 0;
-            if (VOWEL_MATRAS[slice2] !== undefined) {
+            const riIsConsonant = slice2 === 'ri' && !lastWasConsonantWithVirama;   // ृ only directly after a consonant (krishna, amrit)
+            if (VOWEL_MATRAS[slice2] !== undefined && !riIsConsonant) {
                 matchedVowel = slice2;
                 vowelLen = 2;
             } else if (VOWEL_MATRAS[slice1] !== undefined) {
