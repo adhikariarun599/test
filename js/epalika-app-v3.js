@@ -2,6 +2,9 @@
  * ePalika.com - बाणगंगा नगरपालिका, कपिलवस्तु
  * आन्तरिक नियन्त्रण प्रणाली (Official UI Controller)
  * Full Super Admin Exclusive Role Assignment, Password Management & System Operations
+ *
+ * CANDIDATE (server-backed): all business data is read from / written to the Cloudflare Worker
+ * API. UI, layout and Nepali text are preserved. Every dynamic value is HTML-escaped (esc()).
  */
 
 document.addEventListener('DOMContentLoaded', function() {
@@ -11,25 +14,97 @@ document.addEventListener('DOMContentLoaded', function() {
     let selectedEmployeeId = null;
     let performPortalLogin = null;
     let isApiAuthenticated = false;
+    let pageToken = null;          // the login token this page was drawn with
 
     function getCurrentUserSafe() {
         // Never create a local/demo user when no server session exists.
         return isApiAuthenticated ? currentUser : null;
     }
 
+    // -------------------------------------------------------------------------
+    // Security helpers (candidate): every value that came from the server, a file
+    // or a user must pass through esc() before it is placed into innerHTML.
+    // -------------------------------------------------------------------------
+    function esc(value) {
+        if (value === null || value === undefined) return '';
+        return String(value)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/`/g, '&#96;');
+    }
+
+    const ROLE_DISPLAY = {
+        super_admin: 'Super Admin', admin: 'Admin', ward_user: 'Ward User',
+        employee: 'Employee', institution_user: 'Institution User'
+    };
+    const ROLE_CODE_FROM_DISPLAY = {
+        'Super Admin': 'super_admin', 'Admin': 'admin', 'Ward User': 'ward_user',
+        'Employee': 'employee', 'Institution User': 'institution_user'
+    };
+
+    /** UI convenience only – the Worker enforces every permission again. */
+    function can(permission) {
+        const u = getCurrentUserSafe();
+        return !!(u && Array.isArray(u.permissions) && u.permissions.includes(permission));
+    }
+
+    function setBusy(button, busy, busyHtml) {
+        if (!button) return;
+        if (busy) {
+            if (!button.dataset.idleHtml) button.dataset.idleHtml = button.innerHTML;
+            button.disabled = true;
+            button.innerHTML = busyHtml || '<i class="fa-solid fa-spinner fa-spin me-1"></i> कृपया पर्खनुहोस्...';
+        } else {
+            button.disabled = false;
+            if (button.dataset.idleHtml) { button.innerHTML = button.dataset.idleHtml; delete button.dataset.idleHtml; }
+        }
+    }
+
+    /** Keeps a stored reference visible (and unchanged on save) even if its master item was deactivated. */
+    function missingOpt(id, name, list) {
+        if (!id || (list || []).some(x => Number(x.id) === Number(id))) return '';
+        return `<option value="${esc(id)}" selected>${esc(name || ('#' + id))} (निष्क्रिय)</option>`;
+    }
+
+    function loadingHtml(text) {
+        return `<div class="p-5 text-center text-muted font-devanagari"><i class="fa-solid fa-spinner fa-spin fa-2x mb-3 d-block"></i>${esc(text || 'विवरण सर्भरबाट लोड हुँदैछ...')}</div>`;
+    }
+
+    function errorPanelHtml(title, err) {
+        return `<div class="alert alert-danger m-4 p-4 font-devanagari shadow-sm">
+                    <h5 class="fw-bold mb-2"><i class="fa-solid fa-triangle-exclamation me-2"></i>${esc(title)}</h5>
+                    <p class="mb-2">${esc((err && err.message) || 'अज्ञात त्रुटि')}</p>
+                    <button type="button" class="btn btn-sm btn-outline-danger" data-retry-tab="1"><i class="fa-solid fa-rotate-right me-1"></i> पुनः प्रयास गर्नुहोस्</button>
+                </div>`;
+    }
+
+    function firstFieldError(err) {
+        if (err && err.errors && typeof err.errors === 'object') {
+            const k = Object.keys(err.errors)[0];
+            if (k && typeof err.errors[k] === 'string' && err.errors[k].length > 8) return err.errors[k];
+        }
+        return (err && err.message) || 'त्रुटि भयो।';
+    }
+
     async function restoreServerSession() {
         let result = null;
         try {
             result = await ePalikaDB.verifyServerSession();
-            if (result && result.success && result.user) {
-                currentUser = mapApiUser(result.user);
-                isApiAuthenticated = true;
-                showInternalSystem();
-                return true;
-            }
         } catch (error) {
-            // Keep the token during unexpected/transient failures; the API helper clears it only on 401/403.
+            // Network/server failure: keep the token (it may still be valid) and tell the user.
             console.warn('Session verification could not be completed.');
+            showToast(error.message || 'सर्भरसँग सम्पर्क हुन सकेन।', 'error');
+        }
+
+        if (result && result.success && result.user) {
+            currentUser = mapApiUser(result.user);
+            isApiAuthenticated = true;
+            try {
+                await ePalikaDB.loadReferenceData();
+            } catch (error) {
+                showToast(error.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error');
+            }
+            showInternalSystem();
+            return true;
         }
 
         if (result && result.sessionInvalid) {
@@ -46,10 +121,60 @@ document.addEventListener('DOMContentLoaded', function() {
             id: user.id,
             name: user.fullName || user.username,
             user_code: user.username,
-            role: String(user.role || '').toLowerCase() === 'admin' ? 'Super Admin' : user.role,
+            // Roles are displayed exactly as the server assigns them (no silent 'admin' → 'Super Admin').
+            role: ROLE_DISPLAY[user.role] || 'Employee',
+            roleCode: user.role,
+            permissions: Array.isArray(user.permissions) ? user.permissions : [],
+            wardId: user.wardId || null,
+            employeeId: user.employeeId || null,
+            institution: user.institution || null,
+            mustChangePassword: !!user.mustChangePassword,
             office: 'बाणगंगा नगर कार्यपालिकाको कार्यालय'
         };
     }
+
+    // Removes every record of the ended session from the page (the hidden screens kept the last employee list).
+    function clearInternalScreens() {
+        employeeRenderSeq++;                         // an employee list still loading is not drawn any more
+        pageToken = null;
+        filterState = {}; selectedEmployeeId = null; employeePage = 1; lastEmployeeList = [];
+        if (mainContainer) mainContainer.innerHTML = '';
+        ['master-quick-modal-mount', 'multifilter-modal-mount', 'ward-modal-mount', 'delete-modal-mount', 'role-assignment-modal-mount', 'excel-import-modal-mount']
+            .forEach(id => { const m = document.getElementById(id); if (m) m.innerHTML = ''; });
+    }
+
+    // Back/Forward can bring this page back from browser memory exactly as it was, with the old records on the screen.
+    // Same login: ask the server again. Logged out or another login since then: empty the page and load it fresh.
+    window.addEventListener('pageshow', function(ev) {
+        if (!ev.persisted || !isApiAuthenticated) return;
+        const token = ePalikaDB.getToken();
+        if (token && token === pageToken) { ePalikaDB.verifyServerSession().then(r => { if (r && r.sessionInvalid) location.reload(); }).catch(() => {}); return; }
+        currentUser = null;
+        isApiAuthenticated = false;
+        const internal = document.getElementById('app-internal-system');
+        if (internal) internal.classList.add('d-none');
+        clearInternalScreens();
+        location.reload();
+    });
+
+    // Any 401 from the API (expired/revoked token, disabled account, role change) lands here.
+    window.addEventListener('epalika:session-expired', function(ev) {
+        const wasLoggedIn = isApiAuthenticated;
+        currentUser = null;
+        isApiAuthenticated = false;
+        clearInternalScreens();
+        showLandingPortal();
+        if (wasLoggedIn) {
+            showToast((ev && ev.detail && ev.detail.message) || 'सत्र समाप्त भयो। कृपया पुनः लगईन गर्नुहोस्।', 'error');
+            openLoginModal();
+        }
+    });
+
+    // "पुनः प्रयास" buttons inside error panels re-render the active tab.
+    document.addEventListener('click', function(ev) {
+        const t = ev.target && ev.target.closest ? ev.target.closest('[data-retry-tab]') : null;
+        if (t) { ev.preventDefault(); renderTab(activeTab || 'employees'); }
+    });
 
     const mainContainer = document.getElementById('main-content-display');
     const toastMount = document.getElementById('toast-mount');
@@ -199,6 +324,7 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function showLandingPortal() {
+        activeTab = 'employees';   // P9 UI-1: the next session starts on the default tab, not the previous user's last tab
         const portal = document.getElementById('app-landing-portal');
         const internal = document.getElementById('app-internal-system');
         if (portal) portal.classList.remove('d-none');
@@ -240,18 +366,33 @@ document.addEventListener('DOMContentLoaded', function() {
         syncDynamicPalikaIdentity();
         currentUser = getCurrentUserSafe();
         sessionStorage.setItem('active_session', 'true');
+        pageToken = ePalikaDB.getToken();
         const portal = document.getElementById('app-landing-portal');
         const internal = document.getElementById('app-internal-system');
         if (portal) portal.classList.add('d-none');
         if (internal) internal.classList.remove('d-none');
 
         updateHeaderUserDisplay();
+        if (window.ePalikaAdmin) window.ePalikaAdmin.injectTabs({ can });          // Phase 4: notices / site settings tabs
+        // P9 UI-1: hide a static tab the role cannot read and open the first allowed tab (the server still enforces).
+        const TAB_PERM = { employees: 'employees.read', cooperative: 'institutions.read', drinking_water: 'institutions.read', forest: 'institutions.read', organization: 'institutions.read' };   // UAT-9
+        const tabItem = b => b.closest('li') || b;
+        document.querySelectorAll('.official-tab-btn').forEach(b => {
+            const p = TAB_PERM[b.getAttribute('data-tab')];
+            if (p) tabItem(b).classList.toggle('d-none', !can(p));
+        });
+        const allowedTabs = Array.from(document.querySelectorAll('.official-tab-btn'))
+            .filter(b => !tabItem(b).classList.contains('d-none')).map(b => b.getAttribute('data-tab'));
+        if (!allowedTabs.includes(activeTab || 'employees')) {
+            activeTab = allowedTabs.includes('palika_profile') ? 'palika_profile' : (allowedTabs[0] || 'settings');
+        }
         document.querySelectorAll('.official-tab-btn').forEach(b => {
             if (b.getAttribute('data-tab') === (activeTab || 'employees')) b.classList.add('active');
             else b.classList.remove('active');
         });
         renderTab(activeTab || 'employees');
         window.scrollTo(0, 0);
+        if (currentUser.mustChangePassword && !document.getElementById('own-pass-form')) openChangeOwnPasswordModal();
     }
 
     function setupLandingPortal() {
@@ -345,7 +486,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     html += palikaList.map(p => {
                         const name = typeof p === 'string' ? p : p.name;
                         const isSelected = (provKey === 'lumbini' && name.includes('बाणगंगा')) ? 'selected' : '';
-                        return `<option value="${name}" ${isSelected}>${name}</option>`;
+                        return `<option value="${esc(name)}" ${isSelected}>${esc(name)}</option>`;
                     }).join('');
                     palikaSelect.innerHTML = html;
                 }
@@ -430,8 +571,16 @@ document.addEventListener('DOMContentLoaded', function() {
                 currentUser = mapApiUser(result.user);
                 isApiAuthenticated = true;
                 if (targetTab) activeTab = targetTab;
+                try {
+                    await ePalikaDB.loadReferenceData();
+                } catch (refErr) {
+                    showToast(refErr.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error');
+                }
                 showInternalSystem();
                 showToast(`स्वागत छ! ${currentUser.name} को रूपमा प्रवेश हुनुभयो।`, 'success');
+                if (currentUser.mustChangePassword) {
+                    setTimeout(() => showToast('सुरक्षाका लागि आफ्नो पासवर्ड तुरुन्त परिवर्तन गर्नुहोस् (सेटिङ → मेरो पासवर्ड परिवर्तन)।', 'error'), 600);
+                }
                 return true;
             } catch (error) {
                 console.error('Server login failed:', error);
@@ -620,11 +769,12 @@ document.addEventListener('DOMContentLoaded', function() {
     }
     window.switchTab = switchTab;
 
-    function completePortalLogout() {
-        ePalikaDB.logout();
+    async function completePortalLogout() {
+        await ePalikaDB.logout();          // revokes the token on the server, then clears the tab session
         sessionStorage.removeItem('active_session');
         currentUser = null;
         isApiAuthenticated = false;
+        clearInternalScreens();
         showLandingPortal();
         showToast('सफलतापूर्वक लगआउट भयो।', 'info');
     }
@@ -678,7 +828,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-dark">प्रयोगकर्ता संकेत (Username):</label>
                                     <div class="input-group">
                                         <span class="input-group-text bg-white"><i class="fa-solid fa-user text-muted"></i></span>
-                                        <input type="text" id="login-user-code" class="form-control" placeholder="Admin Username" value="${activeUser ? activeUser.user_code : ''}" autocomplete="username" required>
+                                        <input type="text" id="login-user-code" class="form-control" placeholder="Admin Username" value="${esc(activeUser ? activeUser.user_code : '')}" autocomplete="username" required>
                                     </div>
                                 </div>
                                 <div class="mb-4">
@@ -755,6 +905,15 @@ document.addEventListener('DOMContentLoaded', function() {
             case 'organization':
                 renderInstitutionTab('organization', 'संघसंस्था');
                 break;
+            case 'notices':
+            case 'site_settings':
+                // Phase 4: admin screens live in epalika-admin.candidate.js (permission-checked there and on the server).
+                if (window.ePalikaAdmin) {
+                    window.ePalikaAdmin.renderTab(tab, document.getElementById('main-content-display') || mainContainer, { can, showToast });
+                    break;
+                }
+                renderEmployeesTab();
+                break;
             default:
                 renderEmployeesTab();
         }
@@ -763,18 +922,45 @@ document.addEventListener('DOMContentLoaded', function() {
     // =========================================================================
     // 1. कर्मचारी (EMPLOYEE MANAGEMENT)
     // =========================================================================
-    function renderEmployeesTab() {
+    let employeeRenderSeq = 0;
+    let employeePage = 1;
+    const EMPLOYEE_PAGE_SIZE = 500;
+    let lastEmployeeList = [];
+
+    // Ward choices of the employee form. An old record can hold only the ward number; a removed ward stays visible so that Save does not lose it.
+    function wardOptions(emp) {
+        const wards = ePalikaDB.getWards();
+        const own = emp.ward_id ? wards.find(w => Number(w.id) === Number(emp.ward_id)) : wards.find(w => emp.ward_number && Number(w.ward_number) === Number(emp.ward_number));
+        const label = w => `वडा नं. ${esc(w.ward_number)}${w.office_name_ne ? ' - ' + esc(w.office_name_ne) : ''}`;
+        return '<option value="">-- छैन --</option>' + wards.map(w => `<option value="${esc(w.id)}" ${own && own.id === w.id ? 'selected' : ''}>${label(w)}</option>`).join('')
+            + (emp.ward_id && !own ? `<option value="${esc(emp.ward_id)}" selected>वडा नं. ${esc(emp.ward_number || emp.ward_id)} (सूचीमा छैन)</option>` : '');
+    }
+
+    async function renderEmployeesTab() {
         const targetContainer = document.getElementById('main-content-display') || mainContainer;
         if (!targetContainer) return;
+        const seq = ++employeeRenderSeq;
+        if (!targetContainer.querySelector('#ref-employee-form')) targetContainer.innerHTML = loadingHtml();
         try {
             const user = getCurrentUserSafe();
             const masters = ePalikaDB.getMasters();
-            const employees = ePalikaDB.getEmployees(filterState) || [];
-            const totalCount = employees.length;
+            const [list, selected] = await Promise.all([
+                ePalikaDB.fetchEmployees(filterState, employeePage, EMPLOYEE_PAGE_SIZE),
+                selectedEmployeeId ? ePalikaDB.getEmployeeById(selectedEmployeeId).catch(() => null) : Promise.resolve(null)
+            ]);
+            if (seq !== employeeRenderSeq || activeTab !== 'employees') return;   // a newer render won
+            const employees = list.items;
+            lastEmployeeList = employees;
+            const totalCount = list.total;
+            const totalPages = Math.max(1, Math.ceil(totalCount / EMPLOYEE_PAGE_SIZE));
             const activeFilterCount = Object.keys(filterState).filter(k => k !== 'search' && filterState[k] && (!Array.isArray(filterState[k]) || filterState[k].length > 0)).length;
 
-            const emp = selectedEmployeeId ? (ePalikaDB.getEmployeeById(selectedEmployeeId) || {}) : {};
+            const emp = selected ? { ...selected } : {};
+            if (!selected) selectedEmployeeId = null;
+            // Display age: from BS date of birth when determinable, else the stored value (never invented).
+            if (emp.id) emp.age = emp.computed_age ?? ePalikaDB.calculateBsAge(emp.dob) ?? emp.age ?? null;
             const isPublic = (user && user.role === 'Public');
+            const canWriteEmp = can('employees.write');
 
             targetContainer.innerHTML = `
                 <div class="emp-ref-form-container ${isPublic ? 'd-none' : ''}">
@@ -785,7 +971,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">कर्मचारीको कोड:</td>
                             <td style="width: 25%;">
                                 <div class="d-flex gap-1">
-                                    <input type="text" id="f-emp-code" class="form-field-input fw-bold" value="${emp.employee_code || ''}" placeholder="EMP-...">
+                                    <input type="text" id="f-emp-code" class="form-field-input fw-bold" value="${esc(emp.employee_code || '')}" placeholder="EMP-...">
                                     <button type="button" class="btn btn-sm btn-outline-secondary" id="btn-show-all-records" title="Show All Records" style="white-space:nowrap; font-size:0.75rem;">
                                         Show All Records
                                     </button>
@@ -795,7 +981,8 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td style="width: 25%;">
                                 <div class="select-with-icon">
                                     <select id="f-office" class="form-field-select">
-                                        ${(masters.offices || []).map(o => `<option value="${o.id}" ${emp.office_id == o.id ? 'selected':''}>${o.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.offices || []).map(o => `<option value="${esc(o.id)}" ${emp.office_id == o.id ? 'selected':''}>${esc(o.name_ne)}</option>`).join('')}${missingOpt(emp.office_id, emp.office_name, masters.offices)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('offices', 'कार्यालय')" title="मास्टर थप/सम्पादन">🏢</button>
                                 </div>
@@ -803,7 +990,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">हालको पदमा नियुक्ति:</td>
                             <td style="width: 25%;">
                                 <div class="nepali-date-wrapper">
-                                    <input type="text" id="f-curr-app-date" class="form-field-input nepali-date-input" value="${emp.current_position_appointment_date || ''}">
+                                    <input type="text" id="f-curr-app-date" class="form-field-input nepali-date-input" value="${esc(emp.current_position_appointment_date || '')}">
                                     <span class="nepali-date-btn" title="पात्रो खोल्नुहोस्"><i class="fa-solid fa-calendar-days"></i></span>
                                 </div>
                             </td>
@@ -814,9 +1001,10 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">क्र.सं.:</td>
                             <td>
                                 <div class="d-flex align-items-center gap-2">
-                                    <input type="text" id="f-serial-no" class="form-field-input" style="width:70px;" value="${emp.serial_number || ''}">
+                                    <input type="text" id="f-serial-no" class="form-field-input" style="width:70px;" value="${esc(emp.serial_number || '')}">
                                     <span class="form-field-label">लिङ्ग:</span>
                                     <select id="f-gender" class="form-field-select">
+                                        <option value="" ${!emp.gender ? 'selected' : ''}>--</option>
                                         <option value="पुरुष" ${emp.gender==='पुरुष'?'selected':''}>पुरुष</option>
                                         <option value="महिला" ${emp.gender==='महिला'?'selected':''}>महिला</option>
                                         <option value="अन्य" ${emp.gender==='अन्य'?'selected':''}>अन्य</option>
@@ -827,7 +1015,8 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-employment-type" class="form-field-select">
-                                        ${(masters.employmentTypes || []).map(et => `<option value="${et.id}" ${emp.employment_type_id == et.id ? 'selected':''}>${et.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.employmentTypes || []).map(et => `<option value="${esc(et.id)}" ${emp.employment_type_id == et.id ? 'selected':''}>${esc(et.name_ne)}</option>`).join('')}${missingOpt(emp.employment_type_id, emp.employment_type_name, masters.employmentTypes)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('employmentTypes', 'स्थायी/करार')" title="मास्टर थप">🏢</button>
                                 </div>
@@ -835,7 +1024,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">हालको पदमा हाजिर:</td>
                             <td>
                                 <div class="nepali-date-wrapper">
-                                    <input type="text" id="f-curr-join-date" class="form-field-input nepali-date-input" value="${emp.current_position_joining_date || ''}">
+                                    <input type="text" id="f-curr-join-date" class="form-field-input nepali-date-input" value="${esc(emp.current_position_joining_date || '')}">
                                     <span class="nepali-date-btn" title="पात्रो खोल्नुहोस्"><i class="fa-solid fa-calendar-days"></i></span>
                                 </div>
                             </td>
@@ -846,7 +1035,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">कर्मचारीको नाम:</td>
                             <td>
                                 <div class="position-relative d-flex align-items-center">
-                                    <input type="text" id="f-name-ne" class="form-field-input fw-bold text-primary pe-5" value="${emp.full_name_ne || ''}" placeholder="अंग्रेजीमा नाम टाइप गरी Space थिच्नुहोस् (उदा: bhaktaraj joshi)..." autocomplete="off">
+                                    <input type="text" id="f-name-ne" class="form-field-input fw-bold text-primary pe-5" value="${esc(emp.full_name_ne || '')}" placeholder="अंग्रेजीमा नाम टाइप गरी Space थिच्नुहोस् (उदा: bhaktaraj joshi)..." autocomplete="off">
                                     <span class="unicode-badge-indicator active" id="badge-toggle-unicode" title="रोमनाइज्ड युनिकोड चालू छ (नाम टाइप गरी Space थिच्नुहोस्, वा Ctrl+G थिचेर En/क टगल गर्नुहोस्)">
                                         <i class="fa-solid fa-keyboard me-1"></i>क
                                     </span>
@@ -856,7 +1045,8 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-service-type" class="form-field-select">
-                                        ${(masters.serviceTypes || []).map(st => `<option value="${st.id}" ${emp.service_type_id == st.id ? 'selected':''}>${st.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.serviceTypes || []).map(st => `<option value="${esc(st.id)}" ${emp.service_type_id == st.id ? 'selected':''}>${esc(st.name_ne)}</option>`).join('')}${missingOpt(emp.service_type_id, emp.service_type_name, masters.serviceTypes)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('serviceTypes', 'सेवाको किसिम')" title="मास्टर थप">🏢</button>
                                 </div>
@@ -864,7 +1054,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">यस कार्यालयमा हाजिर:</td>
                             <td>
                                 <div class="nepali-date-wrapper">
-                                    <input type="text" id="f-office-join-date" class="form-field-input nepali-date-input" value="${emp.current_office_joining_date || ''}">
+                                    <input type="text" id="f-office-join-date" class="form-field-input nepali-date-input" value="${esc(emp.current_office_joining_date || '')}">
                                     <span class="nepali-date-btn" title="पात्रो खोल्नुहोस्"><i class="fa-solid fa-calendar-days"></i></span>
                                 </div>
                             </td>
@@ -876,9 +1066,9 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <div class="position-relative w-100">
-                                        <input type="text" id="f-pos-code" list="pos-codes-list" class="form-field-input fw-bold font-monospace" value="${emp.position_code || ''}" placeholder="उदा: POS-001 (म्यानुअल टाइप वा छनोट)..." autocomplete="off">
+                                        <input type="text" id="f-pos-code" list="pos-codes-list" class="form-field-input fw-bold font-monospace" value="${esc(emp.position_code || '')}" placeholder="उदा: POS-001 (म्यानुअल टाइप वा छनोट)..." autocomplete="off">
                                         <datalist id="pos-codes-list">
-                                            ${(masters.positionCodes || []).map(pc => `<option value="${pc.name_ne}">`).join('')}
+                                            ${(masters.positionCodes || []).map(pc => `<option value="${esc(pc.name_ne)}">`).join('')}
                                         </datalist>
                                     </div>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('positionCodes', 'पदको कोड')" title="मास्टर थप/हटाउने">🏢</button>
@@ -887,14 +1077,15 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">दरबन्दी:</td>
                             <td>
                                 <select id="f-staff-quota" class="form-field-select">
-                                    <option value="हो" ${emp.staff_quota === 'हो' || emp.staff_quota === 'स्वीकृत' || !emp.staff_quota ? 'selected' : ''}>हो</option>
+                                    <option value="" ${emp.id && !emp.staff_quota ? 'selected' : ''}>--</option>
+                                    <option value="हो" ${emp.staff_quota === 'हो' || emp.staff_quota === 'स्वीकृत' || (!emp.id && !emp.staff_quota) ? 'selected' : ''}>हो</option>
                                     <option value="होइन" ${emp.staff_quota === 'होइन' ? 'selected' : ''}>होइन</option>
                                 </select>
                             </td>
                             <td class="form-field-label">रमानाभई आएको मिति:</td>
                             <td>
                                 <div class="nepali-date-wrapper">
-                                    <input type="text" id="f-transfer-date" class="form-field-input nepali-date-input" value="${emp.transfer_release_date || ''}">
+                                    <input type="text" id="f-transfer-date" class="form-field-input nepali-date-input" value="${esc(emp.transfer_release_date || '')}">
                                     <span class="nepali-date-btn" title="पात्रो खोल्नुहोस्"><i class="fa-solid fa-calendar-days"></i></span>
                                 </div>
                             </td>
@@ -906,7 +1097,8 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-designation" class="form-field-select">
-                                        ${(masters.designations || []).map(d => `<option value="${d.id}" ${emp.designation_id == d.id ? 'selected':''}>${d.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.designations || []).map(d => `<option value="${esc(d.id)}" ${emp.designation_id == d.id ? 'selected':''}>${esc(d.name_ne)}</option>`).join('')}${missingOpt(emp.designation_id, emp.designation_name, masters.designations)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('designations', 'पद')">🏢</button>
                                 </div>
@@ -914,15 +1106,17 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">बहाल विदा वा अन्य:</td>
                             <td>
                                 <select id="f-duty-status" class="form-field-select">
+                                    <option value="" ${emp.id && !emp.duty_status ? 'selected' : ''}>--</option>
                                     <option value="कार्यरत" ${emp.duty_status==='कार्यरत'?'selected':''}>कार्यरत</option>
                                     <option value="विदा" ${emp.duty_status==='विदा'?'selected':''}>विदा</option>
                                     <option value="काज" ${emp.duty_status==='काज'?'selected':''}>काज</option>
                                     <option value="सरुवा" ${emp.duty_status==='सरुवा'?'selected':''}>सरुवा</option>
+                                    ${emp.duty_status && !['कार्यरत','विदा','काज','सरुवा'].includes(emp.duty_status) ? `<option value="${esc(emp.duty_status)}" selected>${esc(emp.duty_status)}</option>` : ''}
                                 </select>
                             </td>
                             <td class="form-field-label">कर्मचारी संकेत नं:</td>
                             <td>
-                                <input type="text" id="f-sheet-roll" class="form-field-input" value="${emp.personnel_sheet_roll_no || ''}">
+                                <input type="text" id="f-sheet-roll" class="form-field-input" value="${esc(emp.personnel_sheet_roll_no || '')}">
                             </td>
                         </tr>
 
@@ -932,18 +1126,19 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-level" class="form-field-select">
-                                        ${(masters.levels || []).map(l => `<option value="${l.id}" ${emp.level_id == l.id ? 'selected':''}>${l.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.levels || []).map(l => `<option value="${esc(l.id)}" ${emp.level_id == l.id ? 'selected':''}>${esc(l.name_ne)}</option>`).join('')}${missingOpt(emp.level_id, emp.level_name, masters.levels)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('levels', 'तह')">🏢</button>
                                 </div>
                             </td>
                             <td class="form-field-label">ई-मेल:</td>
                             <td>
-                                <input type="text" id="f-email" class="form-field-input font-monospace" value="${emp.email || ''}" placeholder="example@bangangamun.gov.np" autocomplete="email" lang="en" dir="ltr" inputmode="email" pattern="[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}" title="कृपया सही Email Address राख्नुहोस्।">
+                                <input type="text" id="f-email" class="form-field-input font-monospace" value="${esc(emp.email || '')}" placeholder="example@bangangamun.gov.np" autocomplete="email" lang="en" dir="ltr" inputmode="email" pattern="[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}" title="कृपया सही Email Address राख्नुहोस्।">
                             </td>
                             <td class="form-field-label">संचयकोष नं:</td>
                             <td>
-                                <input type="text" id="f-pf-no" class="form-field-input" value="${emp.provident_fund_no || ''}">
+                                <input type="text" id="f-pf-no" class="form-field-input" value="${esc(emp.provident_fund_no || '')}">
                             </td>
                         </tr>
 
@@ -953,18 +1148,19 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-service" class="form-field-select">
-                                        ${(masters.services || []).map(s => `<option value="${s.id}" ${emp.service_id == s.id ? 'selected':''}>${s.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.services || []).map(s => `<option value="${esc(s.id)}" ${emp.service_id == s.id ? 'selected':''}>${esc(s.name_ne)}</option>`).join('')}${missingOpt(emp.service_id, emp.service_name, masters.services)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('services', 'सेवा')">🏢</button>
                                 </div>
                             </td>
                             <td class="form-field-label">मोबाईल नं:</td>
                             <td>
-                                <input type="text" id="f-mobile" class="form-field-input font-monospace" value="${emp.mobile_number || ''}" placeholder="98XXXXXXXX" maxlength="10" autocomplete="off" lang="en" dir="ltr" inputmode="numeric">
+                                <input type="text" id="f-mobile" class="form-field-input font-monospace" value="${esc(emp.mobile_number || '')}" placeholder="98XXXXXXXX" maxlength="10" autocomplete="off" lang="en" dir="ltr" inputmode="numeric">
                             </td>
                             <td class="form-field-label">ना.जि.वि.ना नं:</td>
                             <td>
-                                <input type="text" id="f-cit-no" class="form-field-input" value="${emp.cit_insurance_no || ''}">
+                                <input type="text" id="f-cit-no" class="form-field-input" value="${esc(emp.cit_insurance_no || '')}">
                             </td>
                         </tr>
 
@@ -974,18 +1170,19 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-group" class="form-field-select">
-                                        ${(masters.groups || []).map(g => `<option value="${g.id}" ${emp.group_id == g.id ? 'selected':''}>${g.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.groups || []).map(g => `<option value="${esc(g.id)}" ${emp.group_id == g.id ? 'selected':''}>${esc(g.name_ne)}</option>`).join('')}${missingOpt(emp.group_id, emp.group_name, masters.groups)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('groups', 'समूह')">🏢</button>
                                 </div>
                             </td>
                             <td class="form-field-label">यस कार्यालयमा आएको कार्यालय:</td>
                             <td>
-                                <input type="text" id="f-transferred-from" class="form-field-input" value="${emp.transferred_from_office || ''}">
+                                <input type="text" id="f-transferred-from" class="form-field-input" value="${esc(emp.transferred_from_office || '')}">
                             </td>
                             <td class="form-field-label">लगानीकोष नं:</td>
                             <td>
-                                <input type="text" id="f-inv-no" class="form-field-input" value="${emp.investment_fund_no || ''}">
+                                <input type="text" id="f-inv-no" class="form-field-input" value="${esc(emp.investment_fund_no || '')}">
                             </td>
                         </tr>
 
@@ -995,19 +1192,20 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-qualification" class="form-field-select">
-                                        ${(masters.qualifications || []).map(q => `<option value="${q.id}" ${emp.qualification_id == q.id ? 'selected':''}>${q.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.qualifications || []).map(q => `<option value="${esc(q.id)}" ${emp.qualification_id == q.id ? 'selected':''}>${esc(q.name_ne)}</option>`).join('')}${missingOpt(emp.qualification_id, emp.qualification_name, masters.qualifications)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('qualifications', 'शैक्षिक योग्यता')">🏢</button>
                                 </div>
                             </td>
                             <td class="form-field-label">परिवारको सम्पर्क नं:</td>
                             <td>
-                                <input type="text" id="f-family-contact" class="form-field-input font-monospace" value="${emp.family_contact_number || ''}" placeholder="98XXXXXXXX" maxlength="10" autocomplete="off" lang="en" dir="ltr" inputmode="numeric">
+                                <input type="text" id="f-family-contact" class="form-field-input font-monospace" value="${esc(emp.family_contact_number || '')}" placeholder="98XXXXXXXX" maxlength="10" autocomplete="off" lang="en" dir="ltr" inputmode="numeric">
                             </td>
                             <td class="form-field-label">सुरु नियुक्ती:</td>
                             <td>
                                 <div class="nepali-date-wrapper">
-                                    <input type="text" id="f-initial-app" class="form-field-input nepali-date-input" value="${emp.initial_appointment_date || ''}">
+                                    <input type="text" id="f-initial-app" class="form-field-input nepali-date-input" value="${esc(emp.initial_appointment_date || '')}">
                                     <span class="nepali-date-btn" title="पात्रो खोल्नुहोस्"><i class="fa-solid fa-calendar-days"></i></span>
                                 </div>
                             </td>
@@ -1019,7 +1217,8 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <div class="select-with-icon">
                                     <select id="f-department" class="form-field-select">
-                                        ${(masters.departments || []).map(dp => `<option value="${dp.id}" ${emp.department_id == dp.id ? 'selected':''}>${dp.name_ne}</option>`).join('')}
+                                        <option value="">-- छान्नुहोस् --</option>
+                                        ${(masters.departments || []).map(dp => `<option value="${esc(dp.id)}" ${emp.department_id == dp.id ? 'selected':''}>${esc(dp.name_ne)}</option>`).join('')}${missingOpt(emp.department_id, emp.department_name, masters.departments)}
                                     </select>
                                     <button type="button" class="btn-dropdown-master" onclick="window.openQuickMasterModal('departments', 'शाखा')">🏢</button>
                                 </div>
@@ -1027,17 +1226,28 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td class="form-field-label">जन्म मिति:</td>
                             <td>
                                 <div class="nepali-date-wrapper">
-                                    <input type="text" id="f-dob" class="form-field-input nepali-date-input" value="${emp.dob || ''}">
+                                    <input type="text" id="f-dob" class="form-field-input nepali-date-input" value="${esc(emp.dob || '')}">
                                     <span class="nepali-date-btn" title="पात्रो खोल्नुहोस्"><i class="fa-solid fa-calendar-days"></i></span>
                                 </div>
                             </td>
                             <td class="form-field-label">उमेर:</td>
                             <td>
                                 <span id="f-age-text" class="fw-bold ${emp.age >= 57 ? 'text-danger' : 'text-dark'} font-devanagari ps-2">
-                                    ${emp.age ? emp.age + ' वर्ष' : '........'}
+                                    ${emp.age ? esc(emp.age) + ' वर्ष' : '........'}
                                     ${emp.age >= 57 ? `<span class="badge bg-danger ms-1 font-devanagari" style="font-size:0.7rem;"><i class="fa-solid fa-triangle-exclamation me-1"></i>५७+ पुगेको</span>` : ''}
                                 </span>
                             </td>
+                        </tr>
+
+                        <!-- Row 11: a ward_user sees only the employees of the own ward -->
+                        <tr>
+                            <td class="form-field-label">वडा:</td>
+                            <td>
+                                <select id="f-ward" class="form-field-select" title="वडा कार्यालयमा कार्यरत भए वडा छान्नुहोस्। त्यही वडाको Ward User ले यो कर्मचारी देख्छ।">
+                                    ${wardOptions(emp)}
+                                </select>
+                            </td>
+                            <td colspan="4" class="small text-muted font-devanagari ps-2">वडा कार्यालयको कर्मचारी भए मात्र छान्नुहोस्।</td>
                         </tr>
                     </table>
 
@@ -1048,19 +1258,19 @@ document.addEventListener('DOMContentLoaded', function() {
 
                         <div class="action-buttons-group">
                             <div class="input-group input-group-sm" style="width: 170px;">
-                                <input type="text" id="quick-search-box" class="form-control form-control-sm" placeholder="नाम/कोड..." value="${filterState.search || ''}">
+                                <input type="text" id="quick-search-box" class="form-control form-control-sm" placeholder="नाम/कोड..." value="${esc(filterState.search || '')}">
                                 <button type="button" class="btn btn-ref-search" id="btn-ref-search">Search</button>
                             </div>
 
                             <button type="button" class="btn-ref btn-ref-multi ${activeFilterCount > 0 ? 'border border-warning' : ''}" id="btn-ref-multifilter">
                                 Filter ${activeFilterCount > 0 ? `<span class="badge bg-warning text-dark ms-1">${activeFilterCount}</span>` : ''}
                             </button>
-                            <button type="button" class="btn-ref btn-ref-excel" id="btn-ref-excel" title="एक्सेल/CSV डाउनलोड (Export) गर्नुहोस्">Excel</button>
-                            <button type="button" class="btn-ref btn-ref-import" id="btn-ref-import" title="एक्सेल/CSV बाट कर्मचारीहरू इम्पोर्ट गर्नुहोस्"><i class="fa-solid fa-file-import me-1"></i>Import</button>
-                            <button type="button" class="btn-ref btn-ref-new" id="btn-ref-new">New</button>
-                            <button type="button" class="btn-ref btn-ref-save" id="btn-ref-save">Save</button>
-                            <button type="button" class="btn-ref btn-ref-update" id="btn-ref-update">Update</button>
-                            <button type="button" class="btn-ref btn-ref-delete" id="btn-ref-delete">Delete</button>
+                            <button type="button" class="btn-ref btn-ref-excel ${can('employees.export') ? '' : 'd-none'}" id="btn-ref-excel" title="एक्सेल/CSV डाउनलोड (Export) गर्नुहोस्">Excel</button>
+                            <button type="button" class="btn-ref btn-ref-import ${can('employees.import') ? '' : 'd-none'}" id="btn-ref-import" title="एक्सेल/CSV बाट कर्मचारीहरू इम्पोर्ट गर्नुहोस्"><i class="fa-solid fa-file-import me-1"></i>Import</button>
+                            <button type="button" class="btn-ref btn-ref-new ${canWriteEmp ? '' : 'd-none'}" id="btn-ref-new">New</button>
+                            <button type="button" class="btn-ref btn-ref-save ${canWriteEmp ? '' : 'd-none'}" id="btn-ref-save">Save</button>
+                            <button type="button" class="btn-ref btn-ref-update ${canWriteEmp ? '' : 'd-none'}" id="btn-ref-update">Update</button>
+                            <button type="button" class="btn-ref btn-ref-delete ${can('employees.delete') ? '' : 'd-none'}" id="btn-ref-delete">Delete</button>
                             <button type="button" class="btn-ref btn-ref-exit" onclick="window.print()">Exit</button>
                         </div>
                     </div>
@@ -1122,54 +1332,46 @@ document.addEventListener('DOMContentLoaded', function() {
                         </thead>
                         <tbody>
                             ${employees.map((e, idx) => {
-                                const currentBsYear = 2083;
-                                let empAge = Number(e.age) || 0;
-                                if (empAge <= 0 && e.dob) {
-                                    const cleanDob = String(e.dob).replace(/[०-९]/g, ch => ({'०':'0','१':'1','२':'2','३':'3','४':'4','५':'5','६':'6','७':'7','८':'8','९':'9'}[ch] || ch));
-                                    const yr = parseInt(cleanDob.split(/[-/]/)[0], 10);
-                                    if (yr > 1990 && yr <= 2095) {
-                                        empAge = currentBsYear - yr;
-                                    }
-                                }
+                                const empAge = Number(e.computed_age) || ePalikaDB.calculateBsAge(e.dob) || Number(e.age) || 0;
                                 const is57Plus = empAge >= 57;
                                 const rowClass = is57Plus ? 'table-row-57-alert' : (emp.id == e.id ? 'table-primary':'');
 
                                 return `
-                                    <tr style="cursor:pointer;" class="emp-row-select ${rowClass}" data-id="${e.id}" title="${is57Plus ? 'चेतावनी: ५७ वर्ष पुगिसकेको (अनिवार्य अवकाश निकट)' : 'विवरण सम्पादन गर्न क्लिक गर्नुहोस्'}">
-                                        <td class="sticky-col-sn">${e.serial_number || (idx + 1)}</td>
-                                        <td class="sticky-col-code"><span class="badge bg-light text-dark border">${e.employee_code}</span></td>
+                                    <tr style="cursor:pointer;" class="emp-row-select ${rowClass}" data-id="${Number(e.id)}" title="${is57Plus ? 'चेतावनी: ५७ वर्ष पुगिसकेको (अनिवार्य अवकाश निकट)' : 'विवरण सम्पादन गर्न क्लिक गर्नुहोस्'}">
+                                        <td class="sticky-col-sn">${esc(e.serial_number || ((employeePage - 1) * EMPLOYEE_PAGE_SIZE + idx + 1))}</td>
+                                        <td class="sticky-col-code"><span class="badge bg-light text-dark border">${esc(e.employee_code)}</span></td>
                                         <td class="sticky-col-name emp-name-cell">
-                                            <span class="fw-bold ${is57Plus ? 'text-danger' : 'text-primary'}">${e.full_name_ne}</span>
+                                            <span class="fw-bold ${is57Plus ? 'text-danger' : 'text-primary'}">${esc(e.full_name_ne)}</span>
                                             ${is57Plus ? `<span class="badge bg-danger text-white ms-1 font-devanagari" style="font-size:0.68rem;"><i class="fa-solid fa-triangle-exclamation me-1"></i>५७+ वर्ष</span>` : ''}
                                         </td>
-                                        <td>${empAge > 0 ? `<span class="${is57Plus ? 'fw-bold text-danger' : 'text-dark'}">${empAge} वर्ष</span>` : '-'}</td>
-                                        <td>${e.gender || '-'}</td>
-                                        <td><span class="badge bg-secondary-subtle text-dark">${e.position_code || 'POS-001'}</span></td>
-                                        <td>${e.designation_name || '-'}</td>
-                                        <td>${e.level_name || '-'}</td>
-                                        <td>${e.service_name || '-'}</td>
-                                        <td>${e.group_name || '-'}</td>
-                                        <td>${e.qualification_name || '-'}</td>
-                                        <td>${e.department_name || '-'}</td>
-                                        <td>${e.office_name || '-'}</td>
-                                        <td><span class="badge bg-info-subtle text-dark">${e.employment_type_name || '-'}</span></td>
-                                        <td>${e.service_type_name || '-'}</td>
-                                        <td><span class="badge ${e.staff_quota === 'हो' ? 'bg-success-subtle text-success' : 'bg-secondary-subtle text-dark'}">${e.staff_quota || 'हो'}</span></td>
-                                        <td><span class="badge bg-primary-subtle text-primary">${e.duty_status || 'कार्यरत'}</span></td>
-                                        <td>${e.email ? `<a href="mailto:${e.email}" class="text-decoration-none text-muted">${e.email}</a>` : '-'}</td>
-                                        <td><span class="font-monospace">${e.mobile_number || '-'}</span></td>
-                                        <td>${e.transferred_from_office || '-'}</td>
-                                        <td><span class="font-monospace">${e.family_contact_number || '-'}</span></td>
-                                        <td><span class="badge bg-light text-dark border font-monospace">${e.initial_appointment_date || '-'}</span></td>
-                                        <td><span class="badge bg-light text-dark border font-monospace">${e.current_position_appointment_date || '-'}</span></td>
-                                        <td><span class="badge bg-light text-dark border font-monospace">${e.current_position_joining_date || '-'}</span></td>
-                                        <td><span class="badge bg-light text-dark border font-monospace">${e.current_office_joining_date || '-'}</span></td>
-                                        <td><span class="badge bg-light text-dark border font-monospace">${e.transfer_release_date || '-'}</span></td>
-                                        <td><span class="font-monospace">${e.personnel_sheet_roll_no || '-'}</span></td>
-                                        <td><span class="font-monospace">${e.provident_fund_no || '-'}</span></td>
-                                        <td><span class="font-monospace">${e.cit_insurance_no || '-'}</span></td>
-                                        <td><span class="font-monospace">${e.investment_fund_no || '-'}</span></td>
-                                        <td><span class="badge bg-light text-dark border font-monospace">${e.dob || '-'}</span></td>
+                                        <td>${empAge > 0 ? `<span class="${is57Plus ? 'fw-bold text-danger' : 'text-dark'}">${esc(empAge)} वर्ष</span>` : '-'}</td>
+                                        <td>${esc(e.gender || '-')}</td>
+                                        <td><span class="badge bg-secondary-subtle text-dark">${esc(e.position_code || '-')}</span></td>
+                                        <td>${esc(e.designation_name || '-')}</td>
+                                        <td>${esc(e.level_name || '-')}</td>
+                                        <td>${esc(e.service_name || '-')}</td>
+                                        <td>${esc(e.group_name || '-')}</td>
+                                        <td>${esc(e.qualification_name || '-')}</td>
+                                        <td>${esc(e.department_name || '-')}</td>
+                                        <td>${esc(e.office_name || '-')}</td>
+                                        <td><span class="badge bg-info-subtle text-dark">${esc(e.employment_type_name || '-')}</span></td>
+                                        <td>${esc(e.service_type_name || '-')}</td>
+                                        <td><span class="badge ${e.staff_quota === 'हो' ? 'bg-success-subtle text-success' : 'bg-secondary-subtle text-dark'}">${esc(e.staff_quota || '-')}</span></td>
+                                        <td><span class="badge bg-primary-subtle text-primary">${esc(e.duty_status || '-')}</span></td>
+                                        <td>${e.email ? `<a href="mailto:${esc(encodeURIComponent(e.email).replace(/%40/g, '@'))}" class="text-decoration-none text-muted">${esc(e.email)}</a>` : '-'}</td>
+                                        <td><span class="font-monospace">${esc(e.mobile_number || '-')}</span></td>
+                                        <td>${esc(e.transferred_from_office || '-')}</td>
+                                        <td><span class="font-monospace">${esc(e.family_contact_number || '-')}</span></td>
+                                        <td><span class="badge bg-light text-dark border font-monospace">${esc(e.initial_appointment_date || '-')}</span></td>
+                                        <td><span class="badge bg-light text-dark border font-monospace">${esc(e.current_position_appointment_date || '-')}</span></td>
+                                        <td><span class="badge bg-light text-dark border font-monospace">${esc(e.current_position_joining_date || '-')}</span></td>
+                                        <td><span class="badge bg-light text-dark border font-monospace">${esc(e.current_office_joining_date || '-')}</span></td>
+                                        <td><span class="badge bg-light text-dark border font-monospace">${esc(e.transfer_release_date || '-')}</span></td>
+                                        <td><span class="font-monospace">${esc(e.personnel_sheet_roll_no || '-')}</span></td>
+                                        <td><span class="font-monospace">${esc(e.provident_fund_no || '-')}</span></td>
+                                        <td><span class="font-monospace">${esc(e.cit_insurance_no || '-')}</span></td>
+                                        <td><span class="font-monospace">${esc(e.investment_fund_no || '-')}</span></td>
+                                        <td><span class="badge bg-light text-dark border font-monospace">${esc(e.dob || '-')}</span></td>
                                         <td>
                                             ${is57Plus 
                                                 ? `<span class="badge bg-danger font-devanagari"><i class="fa-solid fa-bell me-1"></i>५७+ (अवकाश निकट)</span>` 
@@ -1182,19 +1384,30 @@ document.addEventListener('DOMContentLoaded', function() {
                         </tbody>
                     </table>
                 </div>
+                ${totalPages > 1 ? `
+                <div class="d-flex justify-content-between align-items-center p-2 small font-devanagari">
+                    <span>पृष्ठ ${employeePage} / ${totalPages} (कुल ${totalCount} जना)</span>
+                    <div class="btn-group btn-group-sm">
+                        <button type="button" class="btn btn-outline-secondary" id="btn-emp-prev" ${employeePage <= 1 ? 'disabled' : ''}>« अघिल्लो</button>
+                        <button type="button" class="btn btn-outline-secondary" id="btn-emp-next" ${employeePage >= totalPages ? 'disabled' : ''}>अर्को »</button>
+                    </div>
+                </div>` : ''}
             </div>
         `;
 
         attachEmployeeRefEvents();
+        // Phase 4: photo widget for the selected employee (read for employees.read, change for employees.write)
+        if (window.ePalikaAdmin && selectedEmployeeId && can('employees.read')) {
+            window.ePalikaAdmin.mountPhotoWidget(document.getElementById('ref-employee-form'), selectedEmployeeId, { canEdit: can('employees.write'), showToast });
+        }
+        const prev = document.getElementById('btn-emp-prev');
+        const next = document.getElementById('btn-emp-next');
+        if (prev) prev.addEventListener('click', () => { employeePage = Math.max(1, employeePage - 1); renderEmployeesTab(); });
+        if (next) next.addEventListener('click', () => { employeePage += 1; renderEmployeesTab(); });
         } catch (err) {
             console.error('Fatal renderEmployeesTab error:', err);
-            targetContainer.innerHTML = `
-                <div class="alert alert-danger m-4 p-4 font-devanagari shadow-sm">
-                    <h5 class="fw-bold mb-2"><i class="fa-solid fa-triangle-exclamation me-2"></i>कर्मचारी विवरण लोड गर्दा प्राविधिक त्रुटि भयो</h5>
-                    <p class="mb-1">${err.message}</p>
-                    <pre class="small text-muted">${err.stack || ''}</pre>
-                </div>
-            `;
+            if (seq !== employeeRenderSeq) return;
+            targetContainer.innerHTML = errorPanelHtml('कर्मचारी विवरण लोड गर्दा प्राविधिक त्रुटि भयो', err);
         }
     }
 
@@ -1467,6 +1680,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (btnShowAll) {
             btnShowAll.addEventListener('click', () => {
                 filterState = {};
+                employeePage = 1;
                 renderEmployeesTab();
                 showToast('सबै रेकर्डहरू देखाइयो।', 'info');
             });
@@ -1484,6 +1698,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (btnSearch && quickSearch) {
             const doSearch = () => {
                 filterState.search = quickSearch.value.trim();
+                employeePage = 1;
                 renderEmployeesTab();
             };
             btnSearch.addEventListener('click', doSearch);
@@ -1539,15 +1754,21 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const btnDelete = document.getElementById('btn-ref-delete');
         if (btnDelete) {
-            btnDelete.addEventListener('click', () => {
+            btnDelete.addEventListener('click', async () => {
                 let emp = null;
-                if (selectedEmployeeId) {
-                    emp = ePalikaDB.getEmployeeById(selectedEmployeeId);
-                } else {
-                    const currentCode = document.getElementById('f-emp-code')?.value.trim();
-                    if (currentCode) {
-                        emp = ePalikaDB.getEmployees().find(e => e.employee_code.toLowerCase() === currentCode.toLowerCase());
+                try {
+                    if (selectedEmployeeId) {
+                        emp = lastEmployeeList.find(e => Number(e.id) === Number(selectedEmployeeId)) || await ePalikaDB.getEmployeeById(selectedEmployeeId);
+                    } else {
+                        const currentCode = document.getElementById('f-emp-code')?.value.trim();
+                        if (currentCode) {
+                            const found = await ePalikaDB.fetchEmployees({ search: currentCode }, 1, 50);
+                            emp = found.items.find(e => String(e.employee_code || '').toLowerCase() === currentCode.toLowerCase()) || null;
+                        }
                     }
+                } catch (err) {
+                    showToast(err.message, 'error');
+                    return;
                 }
                 if (!emp) {
                     showToast('कृपया हटाउनको लागि पहिले तलको सूचीबाट कर्मचारी छनोट गर्नुहोस् वा कोड राख्नुहोस्।', 'error');
@@ -1575,11 +1796,11 @@ document.addEventListener('DOMContentLoaded', function() {
                         <div class="modal-body p-4 bg-light">
                             <div class="p-3 bg-white border border-danger-subtle rounded mb-3">
                                 <div class="d-flex justify-content-between align-items-center mb-1">
-                                    <span class="fw-bold text-dark font-devanagari fs-6">${emp.full_name_ne}</span>
-                                    <span class="badge bg-danger">${emp.employee_code}</span>
+                                    <span class="fw-bold text-dark font-devanagari fs-6">${esc(emp.full_name_ne)}</span>
+                                    <span class="badge bg-danger">${esc(emp.employee_code)}</span>
                                 </div>
                                 <div class="small text-muted">
-                                    पद: <strong>${emp.designation_name || '-'}</strong> | शाखा: <strong>${emp.department_name || '-'}</strong>
+                                    पद: <strong>${esc(emp.designation_name || '-')}</strong> | शाखा: <strong>${esc(emp.department_name || '-')}</strong>
                                 </div>
                             </div>
 
@@ -1588,8 +1809,8 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-dark font-devanagari">
                                         मेटाउने रेकर्डको कोड नं. राख्नुहोस्:
                                     </label>
-                                    <input type="text" id="modal-delete-confirm-code" class="form-control fw-bold font-monospace" placeholder="उदा: ${emp.employee_code}" required autocomplete="off">
-                                    <div class="form-text small text-muted">रेकर्ड मेटाउन निश्चित गर्न माथिको कर्मचारी कोड (<code>${emp.employee_code}</code>) टाइप गर्नुहोस्।</div>
+                                    <input type="text" id="modal-delete-confirm-code" class="form-control fw-bold font-monospace" placeholder="उदा: ${esc(emp.employee_code)}" required autocomplete="off">
+                                    <div class="form-text small text-muted">रेकर्ड मेटाउन निश्चित गर्न माथिको कर्मचारी कोड (<code>${esc(emp.employee_code)}</code>) टाइप गर्नुहोस्।</div>
                                 </div>
 
                                 <div class="mb-4">
@@ -1609,7 +1830,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <button type="button" class="btn btn-secondary btn-sm px-3" onclick="document.getElementById('delete-modal-mount').innerHTML='';">
                                         Cancel (रद्द)
                                     </button>
-                                    <button type="submit" class="btn btn-danger btn-sm fw-bold px-4">
+                                    <button type="submit" class="btn btn-danger btn-sm fw-bold px-4" id="btn-confirm-emp-delete">
                                         <i class="fa-solid fa-trash me-1"></i> Delete (मेटाउनुहोस्)
                                     </button>
                                 </div>
@@ -1622,25 +1843,36 @@ document.addEventListener('DOMContentLoaded', function() {
 
         document.getElementById('modal-delete-confirm-code').focus();
 
-        document.getElementById('employee-delete-confirm-form').addEventListener('submit', function(e) {
+        document.getElementById('employee-delete-confirm-form').addEventListener('submit', async function(e) {
             e.preventDefault();
             const enteredCode = document.getElementById('modal-delete-confirm-code').value.trim();
             const reason = document.getElementById('modal-delete-reason').value;
 
             if (enteredCode.toUpperCase() !== emp.employee_code.trim().toUpperCase()) {
-                alert(`त्रुटि: तपाईंले प्रविष्ट गरेको कोड '${enteredCode}' र कर्मचारीको कोड '${emp.employee_code}' मिलेन। कृपया सही कोड टाइप गर्नुहोस्।`);
+                alert(`त्रुटि: तपाईंले प्रविष्ट गरेको कोड '${enteredCode}' र कर्मचारीको कोड '${esc(emp.employee_code)}' मिलेन। कृपया सही कोड टाइप गर्नुहोस्।`);
                 return;
             }
 
-            ePalikaDB.deleteEmployee(emp.id, reason);
-            mount.innerHTML = '';
-            selectedEmployeeId = null;
-            showToast(`कर्मचारी '${emp.full_name_ne}' (${emp.employee_code}) को रेकर्ड सफलतापूर्वक मेटाइयो (कारण: ${reason})।`, 'success');
-            renderEmployeesTab();
+            const btnDel = document.getElementById('btn-confirm-emp-delete');
+            if (btnDel.disabled) return;
+            setBusy(btnDel, true);
+            try {
+                await ePalikaDB.deleteEmployee(emp.id, reason);
+                mount.innerHTML = '';
+                selectedEmployeeId = null;
+                showToast(`कर्मचारी '${esc(emp.full_name_ne)}' (${esc(emp.employee_code)}) को रेकर्ड सफलतापूर्वक मेटाइयो (कारण: ${reason})।`, 'success');
+                renderEmployeesTab();
+            } catch (err) {
+                showToast(err.message, 'error');
+                setBusy(btnDel, false);
+            }
         });
     }
 
-    function saveOrUpdateEmployee(isUpdate) {
+    let employeeSaveInFlight = false;
+
+    async function saveOrUpdateEmployee(isUpdate) {
+        if (employeeSaveInFlight) return;               // prevent duplicate submissions
         const code = document.getElementById('f-emp-code').value.trim();
         let name = document.getElementById('f-name-ne').value.trim();
 
@@ -1659,40 +1891,38 @@ document.addEventListener('DOMContentLoaded', function() {
             showToast('कृपया कर्मचारीको कोड र नाम अनिवार्य भर्नुहोस्।', 'error');
             return;
         }
+        if (isUpdate && !selectedEmployeeId) {
+            showToast('अद्यावधिक गर्न पहिले तलको सूचीबाट कर्मचारी छनोट गर्नुहोस्।', 'error');
+            return;
+        }
 
         const posCodeInput = document.getElementById('f-pos-code');
-        const posCode = posCodeInput ? posCodeInput.value.trim().toUpperCase() : 'POS-001';
-
-        // Auto-register manually typed code into positionCodes master list
-        if (posCode) {
-            const masterPosCodes = ePalikaDB.getMasters().positionCodes || [];
-            if (!masterPosCodes.some(pc => (pc.name_ne || '').toUpperCase() === posCode)) {
-                ePalikaDB.addMasterItem('positionCodes', posCode);
-            }
-        }
+        const posCode = posCodeInput ? posCodeInput.value.trim().toUpperCase() : '';
+        // (Typed position codes are registered in the master list by the server.)
 
         const rawEmail = document.getElementById('f-email').value.trim().toLowerCase();
         const cleanEmail = rawEmail.replace(/[^a-z0-9@._+-]/g, '');
         const rawFamContact = document.getElementById('f-family-contact').value.trim();
         const cleanFamContact = rawFamContact.replace(/[०-९]/g, ch => NEP_DIGITS[ch] || ch).replace(/[^0-9]/g, '');
+        const idOrNull = elId => { const v = document.getElementById(elId).value; return v ? Number(v) : null; };
 
         const data = {
-            id: isUpdate ? selectedEmployeeId : null,
             employee_code: code,
             serial_number: document.getElementById('f-serial-no').value.trim(),
             full_name_ne: name,
             gender: document.getElementById('f-gender').value,
             dob: document.getElementById('f-dob').value.trim(),
-            position_code: posCode || 'POS-001',
-            office_id: Number(document.getElementById('f-office').value),
-            employment_type_id: Number(document.getElementById('f-employment-type').value),
-            service_type_id: Number(document.getElementById('f-service-type').value),
-            designation_id: Number(document.getElementById('f-designation').value),
-            level_id: Number(document.getElementById('f-level').value),
-            service_id: Number(document.getElementById('f-service').value),
-            group_id: Number(document.getElementById('f-group').value),
-            qualification_id: Number(document.getElementById('f-qualification').value),
-            department_id: Number(document.getElementById('f-department').value),
+            position_code: posCode,
+            office_id: idOrNull('f-office'),
+            employment_type_id: idOrNull('f-employment-type'),
+            service_type_id: idOrNull('f-service-type'),
+            designation_id: idOrNull('f-designation'),
+            level_id: idOrNull('f-level'),
+            service_id: idOrNull('f-service'),
+            group_id: idOrNull('f-group'),
+            qualification_id: idOrNull('f-qualification'),
+            department_id: idOrNull('f-department'),
+            ward_id: idOrNull('f-ward'),
             staff_quota: document.getElementById('f-staff-quota').value,
             duty_status: document.getElementById('f-duty-status').value,
             email: cleanEmail,
@@ -1710,50 +1940,97 @@ document.addEventListener('DOMContentLoaded', function() {
             investment_fund_no: document.getElementById('f-inv-no').value.trim()
         };
 
-        if (data.dob) {
-            const nepToEng = {'०':'0','१':'1','२':'2','३':'3','४':'4','५':'5','६':'6','७':'7','८':'8','९':'9'};
-            const cleanDob = String(data.dob).replace(/[०-९]/g, ch => nepToEng[ch] || ch);
-            const yr = parseInt(cleanDob.split(/[-/]/)[0], 10);
-            if (yr >= 1990 && yr <= 2095) {
-                data.age = 2083 - yr;
+        // Age is derived from the BS date of birth only when it can be determined; otherwise the
+        // stored value is left untouched (never fabricated).
+        const derivedAge = ePalikaDB.calculateBsAge(data.dob);
+        if (derivedAge !== null) data.age = derivedAge;
+
+        const btnSave = document.getElementById('btn-ref-save');
+        const btnUpdate = document.getElementById('btn-ref-update');
+        employeeSaveInFlight = true;
+        setBusy(isUpdate ? btnUpdate : btnSave, true);
+        if (btnSave) btnSave.disabled = true;
+        if (btnUpdate) btnUpdate.disabled = true;
+
+        try {
+            let res;
+            if (isUpdate) {
+                res = await ePalikaDB.updateEmployee(selectedEmployeeId, data);
+                showToast(`कर्मचारी '${name}' को विवरण अद्यावधिक (Updated) भयो।`, 'success');
+            } else {
+                try {
+                    res = await ePalikaDB.createEmployee(data);
+                    showToast(`नयाँ कर्मचारी '${name}' (${code}) सुरक्षित गरियो।`, 'success');
+                } catch (err) {
+                    // Previous behaviour silently overwrote the record that owned this code.
+                    // Now the user must confirm explicitly before that record is updated.
+                    if (err.status === 409 && err.code === 'DUPLICATE_CODE' && err.data.existing_id && can('employees.write')) {
+                        const ok = confirm(`${err.message}\n\nके त्यही रेकर्डलाई यो फारमको विवरणले अद्यावधिक (Update) गर्ने?`);
+                        if (!ok) { showToast('केही परिवर्तन गरिएन।', 'info'); return; }
+                        res = await ePalikaDB.updateEmployee(err.data.existing_id, data);
+                        showToast(`कर्मचारी कोड '${code}' को अवस्थित रेकर्ड अद्यावधिक गरियो।`, 'info');
+                    } else {
+                        throw err;
+                    }
+                }
             }
-        }
-
-        const res = ePalikaDB.saveEmployee(data);
-        if (!res.success) {
-            showToast(res.message || 'त्रुटि भयो।', 'error');
-            return;
-        }
-
-        if (res.duplicate) {
-            showToast(res.message, 'warning');
-            return;
-        }
-
-        if (res.isDuplicatePrevented) {
             selectedEmployeeId = res.id;
-            showToast(`कर्मचारी कोड '${code}' पहिले नै रहेकोले सोही रेकर्डमा AutoUpdate गरियो (डुप्लिकेट हुनबाट बचाइयो)।`, 'info');
-        } else if (res.updated) {
-            selectedEmployeeId = res.id;
-            showToast(`कर्मचारी '${name}' को विवरण अद्यावधिक (Updated) भयो।`, 'success');
-        } else {
-            selectedEmployeeId = res.id;
-            showToast(`नयाँ कर्मचारी '${name}' (${code}) सुरक्षित गरियो।`, 'success');
+            await renderEmployeesTab();
+        } catch (err) {
+            showToast(firstFieldError(err), 'error');
+        } finally {
+            employeeSaveInFlight = false;
+            const s = document.getElementById('btn-ref-save');
+            const u = document.getElementById('btn-ref-update');
+            if (s && s.isConnected) { setBusy(s, false); s.disabled = false; }
+            if (u && u.isConnected) { setBusy(u, false); u.disabled = false; }
         }
-
-        renderEmployeesTab();
     }
 
     // =========================================================================
     // 2. सेटिङ (SETTINGS) - SUPER ADMIN EXCLUSIVE ROLE & USER MANAGEMENT
+    //    (candidate: all accounts, roles and passwords are managed by the Worker API;
+    //     nothing is stored in the browser and no password is ever kept client-side)
     // =========================================================================
-    function renderSettingsTab() {
+    const INSTITUTION_CATEGORY_BY_LABEL = { 'सहकारी': 'cooperative', 'खानेपानी': 'drinking_water', 'वन': 'forest', 'संघसंस्था': 'organization' };
+
+    function generateStrongPassword(length = 14) {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#%+';
+        const pick = n => { const a = new Uint32Array(n); crypto.getRandomValues(a); return Array.from(a, x => chars[x % chars.length]).join(''); };
+        let p = pick(length);
+        while (!/[A-Za-z]/.test(p) || !/[0-9]/.test(p)) p = pick(length);
+        return p;
+    }
+
+    function mapAdminUser(u) {
+        return {
+            id: u.id, user_code: u.username, name: u.fullName, role: ROLE_DISPLAY[u.role] || (u.roleRaw || '-'),
+            roleCode: u.role, mobile_number: u.mobileNumber || '-', wardId: u.wardId, status: u.status,
+            institutionCategory: u.institutionCategory, institutionId: u.institutionId
+        };
+    }
+
+    async function renderSettingsTab() {
         const targetContainer = document.getElementById('main-content-display') || mainContainer;
         if (!targetContainer) return;
+        targetContainer.innerHTML = loadingHtml();
         const user = getCurrentUserSafe();
-        const users = ePalikaDB.getUsers();
-        const employees = ePalikaDB.getEmployees();
         const isSuperAdmin = (user && user.role === 'Super Admin');
+        const canManageUsers = can('users.manage');
+        let users = [], employees = [];
+        try {
+            if (canManageUsers) {
+                const [u, e] = await Promise.all([ePalikaDB.getUsers(), can('employees.read') ? ePalikaDB.getEmployees({}) : Promise.resolve([])]);
+                users = u.map(mapAdminUser);
+                employees = e;
+            }
+        } catch (err) {
+            targetContainer.innerHTML = errorPanelHtml('सेटिङ विवरण लोड गर्दा त्रुटि भयो', err);
+            return;
+        }
+        if (activeTab !== 'settings') return;
+        const roleAllowed = r => isSuperAdmin || ['Ward User', 'Employee', 'Institution User'].includes(r);
+        const wards = ePalikaDB.getWards();
 
         targetContainer.innerHTML = `
             <!-- Top Role Authority Status Banner -->
@@ -1763,23 +2040,26 @@ document.addEventListener('DOMContentLoaded', function() {
                         <i class="fa-solid fa-shield-halved me-2"></i> ${isSuperAdmin ? '👑 Super Admin नियन्त्रण कक्ष: भूमिका (Role) तथा पासवर्ड व्यवस्थापन' : '🔒 सीमित पहुँच: भूमिका परिवर्तन केवल Super Admin ले मात्र गर्न सक्ने'}
                     </h6>
                     <div class="small text-muted">
-                        ${isSuperAdmin ? 
+                        ${isSuperAdmin ?
                             'कुन कर्मचारीलाई कुन Role (Super Admin, Admin/CAO, Ward User, Employee वा Institution) दिने भन्ने सम्पूर्ण अधिकार Super Admin मा सुरक्षित छ।' :
-                            'तपाईं सामान्य प्रशासक/प्रयोगकर्ता हुनुहुन्छ। Role परिवर्तन गर्न Super Admin को रूपमा लगईन हुनुपर्नेछ।'
+                            (canManageUsers ? 'तपाईं Admin हुनुहुन्छ: Ward User, Employee र Institution User खाता मात्र व्यवस्थापन गर्न सक्नुहुन्छ।' : 'तपाईं सामान्य प्रशासक/प्रयोगकर्ता हुनुहुन्छ। Role परिवर्तन गर्न Super Admin को रूपमा लगईन हुनुपर्नेछ।')
                         }
                     </div>
                 </div>
                 <div>
                     <span class="badge ${isSuperAdmin ? 'bg-danger' : 'bg-secondary'} font-devanagari fs-6 me-2">
-                        तपाईंको भूमिका: ${user ? user.role : 'Super Admin'}
+                        तपाईंको भूमिका: ${esc(user ? user.role : '-')}
                     </span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary fw-bold me-1" id="btn-change-own-password">
+                        <i class="fa-solid fa-key me-1"></i> मेरो पासवर्ड परिवर्तन
+                    </button>
                     <button type="button" class="btn btn-sm btn-outline-primary fw-bold" onclick="window.openLoginModal();">
                         <i class="fa-solid fa-right-to-bracket me-1"></i> Super Admin लगईन
                     </button>
                 </div>
             </div>
 
-            <div class="row g-4">
+            <div class="row g-4 ${canManageUsers ? '' : 'd-none'}">
                 <!-- Left: Create User & Assign Role (Form matching PDF Page 1) -->
                 <div class="col-lg-5">
                     <div class="settings-diagram-card">
@@ -1802,7 +2082,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <label class="form-label-gov small text-primary fw-bold">कर्मचारी सूचीबाट छनोट गर्नुहोस् (Auto-fill):</label>
                                 <select id="s-pick-employee" class="form-field-select form-field-select-sm mb-2">
                                     <option value="">-- नयाँ सिधा नाम टाइप गर्ने वा कर्मचारी छान्ने --</option>
-                                    ${employees.map(e => `<option value="${e.id}" data-name="${e.full_name_ne}" data-code="${e.employee_code}" data-phone="${e.mobile_number}">${e.full_name_ne} (${e.employee_code}) - ${e.designation_name}</option>`).join('')}
+                                    ${employees.map(e => `<option value="${esc(e.id)}" data-name="${esc(e.full_name_ne)}" data-code="${esc(e.employee_code)}" data-phone="${esc(e.mobile_number)}">${esc(e.full_name_ne)} (${esc(e.employee_code)}) - ${esc(e.designation_name || '-')}</option>`).join('')}
                                 </select>
                             </div>
 
@@ -1814,20 +2094,28 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <tr>
                                     <td class="form-field-label">प्रयोगकर्ता संकेत:</td>
                                     <td>
-                                        <input type="text" id="s-user-code" class="form-field-input fw-bold text-primary" placeholder="User ID (उदा: ADMIN002)...">
+                                        <input type="text" id="s-user-code" class="form-field-input fw-bold text-primary" placeholder="User ID (उदा: ward01)..." autocomplete="off">
                                     </td>
                                 </tr>
                                 <tr>
                                     <td class="form-field-label">भूमिका (Role):</td>
                                     <td>
-                                        <select id="s-role" class="form-field-select fw-bold text-danger" ${!isSuperAdmin ? 'disabled' : ''}>
-                                            <option value="Super Admin">Super Admin (सम्पूर्ण प्रणाली नियन्त्रण)</option>
-                                            <option value="Admin">Admin (प्रमुख प्रशासकीय अधिकृत - CAO)</option>
+                                        <select id="s-role" class="form-field-select fw-bold text-danger">
+                                            <option value="Super Admin" ${roleAllowed('Super Admin') ? '' : 'disabled'}>Super Admin (सम्पूर्ण प्रणाली नियन्त्रण)</option>
+                                            <option value="Admin" ${roleAllowed('Admin') ? '' : 'disabled'}>Admin (प्रमुख प्रशासकीय अधिकृत - CAO)</option>
                                             <option value="Ward User">Ward User (वडा कार्यालय प्रयोगकर्ता)</option>
                                             <option value="Employee" selected>Employee (कर्मचारी - सामान्य पहुँच)</option>
                                             <option value="Institution User">Institution User (संस्था/सहकारी)</option>
                                         </select>
-                                        ${!isSuperAdmin ? `<div class="small text-danger mt-1">🔒 भूमिका छनोट गर्न Super Admin चाहिन्छ।</div>` : ''}
+                                        ${!isSuperAdmin ? `<div class="small text-danger mt-1">🔒 Super Admin / Admin भूमिका छनोट गर्न Super Admin चाहिन्छ।</div>` : ''}
+                                    </td>
+                                </tr>
+                                <tr id="s-ward-row" style="display:none;">
+                                    <td class="form-field-label">वडा:</td>
+                                    <td>
+                                        <select id="s-ward" class="form-field-select">
+                                            ${wards.map(w => `<option value="${esc(w.id)}">वडा नं. ${esc(w.ward_number)} - ${esc(w.office_name_ne)}</option>`).join('')}
+                                        </select>
                                     </td>
                                 </tr>
                                 <tr>
@@ -1841,6 +2129,10 @@ document.addEventListener('DOMContentLoaded', function() {
                                             <option value="संघसंस्था">संघसंस्था</option>
                                         </select>
                                     </td>
+                                </tr>
+                                <tr id="s-institution-row" style="display:none;">
+                                    <td class="form-field-label">संस्था:</td>
+                                    <td><select id="s-institution" class="form-field-select"><option value="">-- संस्था छान्नुहोस् --</option></select></td>
                                 </tr>
                                 <tr>
                                     <td class="form-field-label">मोबाईल नं.:</td>
@@ -1859,7 +2151,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <td class="form-field-label">पासवर्ड:</td>
                                     <td>
                                         <div class="input-group input-group-sm">
-                                            <input type="text" id="s-password" class="form-control form-control-sm font-monospace" placeholder="पासवर्ड टाइप गर्नुहोस् वा Generate...">
+                                            <input type="text" id="s-password" class="form-control form-control-sm font-monospace" placeholder="कम्तीमा १२ अक्षर (अक्षर + अङ्क) वा Generate..." autocomplete="new-password">
                                             <button class="btn btn-outline-secondary" type="button" id="btn-generate-password-val" title="स्वचालित पासवर्ड">
                                                 Generate
                                             </button>
@@ -1879,7 +2171,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
                         <div class="mt-3 p-3 bg-white border rounded small">
                             <i class="fa-solid fa-circle-info text-primary me-1"></i>
-                            <strong>निर्देशिका (PDF Note):</strong> पासवर्ड मा क्लिक गरिसकेपछि सम्बन्धित मोबाईलमा प्रयोगकर्ता संकेत, पासवर्ड (User ID र Password) पठाइनेछ र प्रयोगकर्ताले तत्काल लगईन गर्न सक्नेछन्।
+                            <strong>निर्देशिका:</strong> खाता सर्भरमा सुरक्षित हुन्छ र पासवर्ड एकपटक मात्र देखाइन्छ। SMS सेवा अहिले जडान गरिएको छैन – पासवर्ड सुरक्षित तरिकाले आफैँ प्रयोगकर्तालाई दिनुहोस्। प्रयोगकर्ताले पहिलो लगईनपछि पासवर्ड परिवर्तन गर्नुपर्छ।
                         </div>
                     </div>
                 </div>
@@ -1906,36 +2198,36 @@ document.addEventListener('DOMContentLoaded', function() {
                                 </thead>
                                 <tbody>
                                     ${users.map(u => `
-                                        <tr>
+                                        <tr class="${Number(u.status) === 1 ? '' : 'text-muted'}">
                                             <td>
-                                                <code class="fw-bold fs-6 text-primary">${u.user_code}</code>
+                                                <code class="fw-bold fs-6 text-primary">${esc(u.user_code)}</code>
                                             </td>
-                                            <td class="fw-bold text-dark">${u.name}</td>
+                                            <td class="fw-bold text-dark">${esc(u.name)} ${Number(u.status) === 1 ? '' : '<span class="badge bg-secondary">निष्क्रिय</span>'}</td>
                                             <td>
                                                 <span class="badge ${u.role === 'Super Admin' ? 'bg-danger' : 'bg-primary-subtle text-primary'} border px-2 py-1">
-                                                    ${u.role}
+                                                    ${esc(u.role)}
                                                 </span>
                                             </td>
-                                            <td>${u.mobile_number}</td>
+                                            <td>${esc(u.mobile_number)}</td>
                                             <td>
                                                 <div class="btn-group btn-group-sm">
-                                                    <!-- Super Admin Exclusive Role Changer Button -->
-                                                    <button class="btn btn-outline-danger btn-sm btn-assign-role" data-id="${u.id}" data-name="${u.name}" data-code="${u.user_code}" data-role="${u.role}" ${!isSuperAdmin ? 'disabled title="केवल Super Admin ले मात्र Role परिवर्तन गर्न सक्छ"' : 'title="भूमिका / Role परिवर्तन गर्नुहोस्"'}>
+                                                    <!-- Role Changer Button -->
+                                                    <button class="btn btn-outline-danger btn-sm btn-assign-role" data-id="${esc(u.id)}" data-name="${esc(u.name)}" data-code="${esc(u.user_code)}" data-role="${esc(u.role)}" ${u.id === user.id ? 'disabled title="आफ्नै भूमिका परिवर्तन गर्न मिल्दैन"' : 'title="भूमिका / Role परिवर्तन गर्नुहोस्"'}>
                                                         <i class="fa-solid fa-user-shield me-1"></i> Role
                                                     </button>
 
-                                                    <!-- Change Password Button -->
-                                                    <button class="btn btn-outline-warning btn-sm btn-change-user-pass" data-id="${u.id}" data-name="${u.name}" data-code="${u.user_code}" title="पासवर्ड बदल्नुहोस्">
+                                                    <!-- Reset Password Button -->
+                                                    <button class="btn btn-outline-warning btn-sm btn-change-user-pass" data-id="${esc(u.id)}" data-name="${esc(u.name)}" data-code="${esc(u.user_code)}" title="पासवर्ड Reset गर्नुहोस्">
                                                         <i class="fa-solid fa-key"></i>
                                                     </button>
 
                                                     <!-- SMS Re-dispatch -->
-                                                    <button class="btn btn-outline-success btn-sm btn-resend-pass" data-name="${u.name}" data-code="${u.user_code}" data-phone="${u.mobile_number}"  title="SMS मार्फत पठाउनुहोस्">
+                                                    <button class="btn btn-outline-success btn-sm btn-resend-pass" title="SMS मार्फत पठाउनुहोस्">
                                                         <i class="fa-solid fa-paper-plane"></i>
                                                     </button>
 
-                                                    ${u.id !== 1 ? `
-                                                        <button class="btn btn-outline-danger btn-sm btn-del-user" data-id="${u.id}" data-name="${u.name}" title="मेटाउनुहोस्">
+                                                    ${u.id !== user.id ? `
+                                                        <button class="btn btn-outline-danger btn-sm btn-del-user" data-id="${esc(u.id)}" data-name="${esc(u.name)}" title="निष्क्रिय गर्नुहोस्">
                                                             <i class="fa-solid fa-trash"></i>
                                                         </button>
                                                     ` : ''}
@@ -1980,6 +2272,22 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
             </div>
 
+            ${can('audit.read') ? `
+            <!-- Audit Logs (Super Admin) -->
+            <div class="gov-panel mt-4">
+                <div class="gov-panel-header d-flex justify-content-between align-items-center">
+                    <span class="gov-panel-title"><i class="fa-solid fa-clipboard-list text-primary me-2"></i> अडिट लग (Audit Logs)</span>
+                    <button type="button" class="btn btn-sm btn-outline-primary" id="btn-load-audit-logs"><i class="fa-solid fa-rotate me-1"></i> पछिल्लो १०० हेर्नुहोस्</button>
+                </div>
+                <div class="table-responsive" id="audit-log-body"><div class="p-3 small text-muted">अडिट लग हेर्न माथिको बटन थिच्नुहोस्।</div></div>
+            </div>` : ''}
+
+            ${ePalikaDB.hasLegacyLocalData() && isSuperAdmin ? `
+            <div class="alert alert-info mt-4 small font-devanagari d-flex justify-content-between align-items-center">
+                <span><i class="fa-solid fa-database me-1"></i> यो Browser मा पुरानो LocalStorage डाटा भेटियो। यो डाटा सर्भरमा स्वतः सारिएको छैन र मेटिएको पनि छैन। माइग्रेसनका लागि यसको ब्याकअप फाइल डाउनलोड गर्नुहोस्।</span>
+                <button type="button" class="btn btn-sm btn-info fw-bold" id="btn-export-legacy-data"><i class="fa-solid fa-download me-1"></i> ब्याकअप डाउनलोड</button>
+            </div>` : ''}
+
             <!-- Role Assignment Modal Mount -->
             <div id="role-assignment-modal-mount"></div>
         `;
@@ -1991,22 +2299,17 @@ document.addEventListener('DOMContentLoaded', function() {
             const masters = ePalikaDB.getMasters();
             const list = masters[category] || [];
             const categoryNames = {
-                positionCodes: 'पदको कोड',
-                designations: 'पद',
-                levels: 'तह',
-                services: 'सेवा',
-                groups: 'समूह',
-                departments: 'शाखा',
-                offices: 'कार्यालय',
-                employmentTypes: 'स्थायी/करार',
-                serviceTypes: 'सेवाको किसिम',
-                qualifications: 'शैक्षिक योग्यता'
+                positionCodes: 'पदको कोड', designations: 'पद', levels: 'तह', services: 'सेवा', groups: 'समूह',
+                departments: 'शाखा', offices: 'कार्यालय', employmentTypes: 'स्थायी/करार',
+                serviceTypes: 'सेवाको किसिम', qualifications: 'शैक्षिक योग्यता'
             };
             const catLabel = categoryNames[category] || 'विकल्प';
+            const canWrite = can('masters.write');
+            const canDelete = can('masters.delete');
 
             body.innerHTML = `
                 <div class="row g-3">
-                    <div class="col-md-5">
+                    <div class="col-md-5 ${canWrite ? '' : 'd-none'}">
                         <div class="p-3 bg-white border rounded shadow-sm">
                             <h6 class="fw-bold font-devanagari text-dark mb-2">
                                 <i class="fa-solid fa-plus-circle text-success me-1"></i> नयाँ ${catLabel} थप्नुहोस्
@@ -2014,15 +2317,15 @@ document.addEventListener('DOMContentLoaded', function() {
                             <form id="setting-add-master-form">
                                 <div class="mb-2">
                                     <label class="form-label small fw-bold text-muted">${catLabel}को नाम / मान:</label>
-                                    <input type="text" id="setting-add-master-input" class="form-control form-control-sm" placeholder="उदा: नयाँ ${catLabel}..." required autocomplete="off">
+                                    <input type="text" id="setting-add-master-input" class="form-control form-control-sm" placeholder="उदा: नयाँ ${catLabel}..." required autocomplete="off" maxlength="200">
                                 </div>
-                                <button type="submit" class="btn btn-sm btn-primary fw-bold font-devanagari w-100">
+                                <button type="submit" class="btn btn-sm btn-primary fw-bold font-devanagari w-100" id="setting-add-master-submit">
                                     <i class="fa-solid fa-check me-1"></i> ${catLabel} सुरक्षित गर्नुहोस्
                                 </button>
                             </form>
                         </div>
                     </div>
-                    <div class="col-md-7">
+                    <div class="${canWrite ? 'col-md-7' : 'col-12'}">
                         <div class="p-3 bg-white border rounded shadow-sm">
                             <div class="d-flex justify-content-between align-items-center mb-2">
                                 <h6 class="fw-bold font-devanagari text-dark mb-0">
@@ -2045,11 +2348,11 @@ document.addEventListener('DOMContentLoaded', function() {
                                         ` : list.map((item, idx) => `
                                             <tr>
                                                 <td class="text-muted small">${idx + 1}</td>
-                                                <td class="fw-bold text-dark font-devanagari">${item.name_ne}</td>
+                                                <td class="fw-bold text-dark font-devanagari">${esc(item.name_ne)}</td>
                                                 <td class="text-end">
-                                                    <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2 btn-del-setting-master" data-id="${item.id}" data-name="${item.name_ne}" title="हटाउनुहोस्">
+                                                    ${canDelete ? `<button type="button" class="btn btn-outline-danger btn-sm py-0 px-2 btn-del-setting-master" data-id="${esc(item.id)}" data-name="${esc(item.name_ne)}" title="हटाउनुहोस्">
                                                         <i class="fa-solid fa-trash-can"></i>
-                                                    </button>
+                                                    </button>` : ''}
                                                 </td>
                                             </tr>
                                         `).join('')}
@@ -2066,24 +2369,37 @@ document.addEventListener('DOMContentLoaded', function() {
                 NepaliUnicode.attach(masterInput, { showToggle: false, enabled: true });
             }
 
-            document.getElementById('setting-add-master-form').addEventListener('submit', function(e) {
+            const addForm = document.getElementById('setting-add-master-form');
+            if (addForm) addForm.addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const btn = document.getElementById('setting-add-master-submit');
+                if (btn && btn.disabled) return;
                 const name = document.getElementById('setting-add-master-input').value.trim();
-                if (name) {
-                    ePalikaDB.addMasterItem(category, name);
+                if (!name) return;
+                setBusy(btn, true);
+                try {
+                    await ePalikaDB.addMasterItem(category, name);
                     showToast(`नयाँ ${catLabel} '${name}' सफलतापूर्वक थप गरियो।`, 'success');
                     renderSettingMasterManager(category);
+                } catch (err) {
+                    showToast(firstFieldError(err), 'error');
+                    setBusy(btn, false);
                 }
             });
 
-            document.querySelectorAll('.btn-del-setting-master').forEach(btn => {
-                btn.addEventListener('click', function() {
+            body.querySelectorAll('.btn-del-setting-master').forEach(btn => {
+                btn.addEventListener('click', async function() {
                     const id = Number(this.getAttribute('data-id'));
                     const name = this.getAttribute('data-name');
-                    if (confirm(`के तपाईं निश्चित हुनुहुन्छ? '${name}' लाई ${catLabel} सूचीबाट हटाउन चाहनुहुन्छ?`)) {
-                        ePalikaDB.deleteMasterItem(category, id);
+                    if (!confirm(`के तपाईं निश्चित हुनुहुन्छ? '${name}' लाई ${catLabel} सूचीबाट हटाउन चाहनुहुन्छ?`)) return;
+                    setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
+                    try {
+                        await ePalikaDB.deleteMasterItem(category, id);
                         showToast(`'${name}' सफलतापूर्वक हटाइयो।`, 'info');
                         renderSettingMasterManager(category);
+                    } catch (err) {
+                        showToast(err.message, 'error');
+                        setBusy(this, false);
                     }
                 });
             });
@@ -2091,11 +2407,63 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const catSelect = document.getElementById('setting-master-category-select');
         if (catSelect) {
-            catSelect.addEventListener('change', function() {
-                renderSettingMasterManager(this.value);
-            });
+            catSelect.addEventListener('change', function() { renderSettingMasterManager(this.value); });
             renderSettingMasterManager(catSelect.value || 'designations');
         }
+
+        const btnOwnPass = document.getElementById('btn-change-own-password');
+        if (btnOwnPass) btnOwnPass.addEventListener('click', openChangeOwnPasswordModal);
+
+        const btnLegacy = document.getElementById('btn-export-legacy-data');
+        if (btnLegacy) btnLegacy.addEventListener('click', () => {
+            const dump = ePalikaDB.exportLegacyLocalData();
+            if (!dump) { showToast('पुरानो डाटा भेटिएन।', 'info'); return; }
+            const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `epalika-localstorage-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+            showToast('पुरानो LocalStorage डाटाको ब्याकअप डाउनलोड भयो (Browser को डाटा परिवर्तन गरिएको छैन)।', 'success');
+        });
+
+        const btnAudit = document.getElementById('btn-load-audit-logs');
+        if (btnAudit) btnAudit.addEventListener('click', async () => {
+            const box = document.getElementById('audit-log-body');
+            setBusy(btnAudit, true);
+            try {
+                const r = await ePalikaDB.getAuditLogs({ limit: 100 });
+                box.innerHTML = `<table class="table-gov"><thead><tr><th>मिति/समय</th><th>प्रयोगकर्ता</th><th>कार्य</th><th>मोड्युल</th><th>विवरण</th><th>IP</th></tr></thead><tbody>
+                    ${(r.items || []).map(l => `<tr><td class="font-monospace small">${esc(l.created_at)}</td><td>${esc(l.username || '-')}</td><td><span class="badge bg-light text-dark border">${esc(l.action)}</span></td><td>${esc(l.module)}</td><td class="small">${esc(l.details)}</td><td class="font-monospace small">${esc(l.ip || '')}</td></tr>`).join('')}
+                    </tbody></table>`;
+            } catch (err) {
+                box.innerHTML = `<div class="p-3 text-danger small">${esc(err.message)}</div>`;
+            } finally { setBusy(btnAudit, false); }
+        });
+
+        if (!canManageUsers) return;
+
+        // Show ward / institution pickers only when the selected role needs them
+        const roleSel = document.getElementById('s-role');
+        const catSel = document.getElementById('s-category');
+        async function syncScopeRows() {
+            const role = roleSel.value;
+            document.getElementById('s-ward-row').style.display = role === 'Ward User' ? '' : 'none';
+            const instRow = document.getElementById('s-institution-row');
+            instRow.style.display = role === 'Institution User' ? '' : 'none';
+            if (role === 'Institution User') {
+                const cat = INSTITUTION_CATEGORY_BY_LABEL[catSel.value];
+                const sel = document.getElementById('s-institution');
+                if (!cat) { sel.innerHTML = '<option value="">-- पहिले वर्ग (सहकारी/खानेपानी/वन/संघसंस्था) छान्नुहोस् --</option>'; return; }
+                sel.innerHTML = '<option value="">लोड हुँदैछ...</option>';
+                try {
+                    const list = await ePalikaDB.getInstitutions(cat);
+                    sel.innerHTML = '<option value="">-- संस्था छान्नुहोस् --</option>' + list.map(i => `<option value="${esc(i.id)}">${esc(i.name_ne)} (${esc(i.reg_number || '-')})</option>`).join('');
+                } catch (err) { sel.innerHTML = `<option value="">${esc(err.message)}</option>`; }
+            }
+        }
+        roleSel.addEventListener('change', syncScopeRows);
+        catSel.addEventListener('change', syncScopeRows);
 
         // Pick Employee Dropdown Auto-Fill
         const pickEmp = document.getElementById('s-pick-employee');
@@ -2104,8 +2472,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 const opt = this.options[this.selectedIndex];
                 if (opt.value) {
                     document.getElementById('s-name').value = opt.getAttribute('data-name');
-                    document.getElementById('s-user-code').value = opt.getAttribute('data-code');
-                    document.getElementById('s-mobile').value = opt.getAttribute('data-phone');
+                    document.getElementById('s-user-code').value = (opt.getAttribute('data-code') || '').toLowerCase();
+                    document.getElementById('s-mobile').value = opt.getAttribute('data-phone') || '';
                     document.getElementById('s-category').value = 'कर्मचारी';
                 }
             });
@@ -2114,136 +2482,115 @@ document.addEventListener('DOMContentLoaded', function() {
         // Enforce English Phone Number in Settings User Creation
         enforceEnglishPhone('s-mobile');
 
-        // Generate password button
+        // Generate password button (cryptographically secure)
         const btnGen = document.getElementById('btn-generate-password-val');
-        if (btnGen) {
-            btnGen.addEventListener('click', () => {
-                const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#';
-                let p = '';
-                for (let i = 0; i < 8; i++) p += chars.charAt(Math.floor(Math.random() * chars.length));
-                document.getElementById('s-password').value = p;
-            });
-        }
+        if (btnGen) btnGen.addEventListener('click', () => { document.getElementById('s-password').value = generateStrongPassword(); });
 
-       
-        // SECURE SERVER-SIDE ADMIN ACCOUNT CREATION
+        // SECURE SERVER-SIDE ACCOUNT CREATION
         const btnCreateUser = document.getElementById('btn-trigger-password-sms');
+        btnCreateUser.addEventListener('click', async () => {
+            if (btnCreateUser.disabled) return;
+            const fullName = document.getElementById('s-name').value.trim();
+            const username = document.getElementById('s-user-code').value.trim();
+            const roleLabel = roleSel.value;
+            const password = document.getElementById('s-password').value;
+            const mobile = document.getElementById('s-mobile').value.trim();
+            if (!fullName || !username) {
+                showToast('कृपया नाम र प्रयोगकर्ता संकेत (Username) अनिवार्य भर्नुहोस्।', 'error');
+                return;
+            }
+            if (password.length < 12) {
+                showToast('Password कम्तीमा १२ अक्षरको हुनुपर्छ (Generate थिच्न सक्नुहुन्छ)।', 'error');
+                return;
+            }
+            const body = {
+                fullName, username, password,
+                role: ROLE_CODE_FROM_DISPLAY[roleLabel] || 'employee',
+                mobile_number: mobile || null,
+                category: catSel.value,
+                is_internal: document.getElementById('s-internal').value === '1'
+            };
+            if (roleLabel === 'Ward User') body.ward_id = Number(document.getElementById('s-ward').value) || null;
+            if (roleLabel === 'Institution User') {
+                body.institution_category = INSTITUTION_CATEGORY_BY_LABEL[catSel.value] || null;
+                body.institution_id = Number(document.getElementById('s-institution').value) || null;
+            }
+            if (roleLabel === 'Employee' && pickEmp && pickEmp.value) body.employee_id = Number(pickEmp.value);
 
-        if (btnCreateUser) {
-            btnCreateUser.addEventListener('click', async () => {
-                const fullName = document.getElementById('s-name').value.trim();
-                const username = document.getElementById('s-user-code').value.trim().toLowerCase();
-                const password = document.getElementById('s-password').value;
-                const token = sessionStorage.getItem('epalika_jwt_token');
+            setBusy(btnCreateUser, true);
+            try {
+                await ePalikaDB.createUser(body);
+                document.getElementById('s-password').value = '';
+                showCredentialOnceModal(fullName, username, mobile, password, 'नयाँ खाता सर्भरमा सुरक्षित भयो');
+                renderSettingsTab();
+            } catch (err) {
+                showToast(firstFieldError(err), 'error');
+                setBusy(btnCreateUser, false);
+            }
+        });
 
-                if (!token) {
-                    showToast('पहिले Admin बाट Login गर्नुहोस्।', 'error');
-                    return;
-                }
-
-                if (fullName !== 'Project Manager' || username !== 'admin') {
-                    showToast('नाम Project Manager र Username admin राख्नुहोस्।', 'error');
-                    return;
-                }
-
-                if (password.length < 12 || password.length > 128) {
-                    showToast('Password 12 देखि 128 अक्षरको हुनुपर्छ।', 'error');
-                    return;
-                }
-
-                btnCreateUser.disabled = true;
-
-                try {
-                    const response = await fetch(
-                        'https://epalika-api.info-arunadhikari2053.workers.dev/api/admin-users',
-                        {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/json',
-                                'Authorization': `Bearer ${token}`
-                            },
-                            body: JSON.stringify({
-                                fullName,
-                                username,
-                                password
-                            })
-                        }
-                    );
-
-                    const result = await response.json();
-
-                    if (!response.ok || !result.success) {
-                        showToast(result.message || 'Account सिर्जना असफल भयो।', 'error');
-                        return;
-                    }
-
-                    document.getElementById('s-password').value = '';
-
-                    showToast(
-                        'Project Manager Admin Account सफलतापूर्वक सिर्जना भयो।',
-                        'success'
-                    );
-
-                } catch (error) {
-                    console.error('Admin creation error:', error);
-                    showToast('Server Connection Failed।', 'error');
-                } finally {
-                    btnCreateUser.disabled = false;
-                }
-            });
-        }
-
-
-        // Super Admin Exclusive Role Changer Modal Trigger
+        // Role Changer Modal Trigger
         document.querySelectorAll('.btn-assign-role').forEach(btn => {
             btn.addEventListener('click', function() {
-                if (!isSuperAdmin) {
-                    alert('त्रुटि: कुन कर्मचारीलाई कुन Role दिने भनेर सेट गर्ने अधिकार केवल Super Admin लाई मात्र छ।');
-                    return;
-                }
                 const uid = Number(this.getAttribute('data-id'));
-                const name = this.getAttribute('data-name');
-                const code = this.getAttribute('data-code');
-                const currentRoleVal = this.getAttribute('data-role');
-
-                openRoleAssignmentModal(uid, name, code, currentRoleVal);
+                const target = users.find(x => x.id === uid);
+                openRoleAssignmentModal(uid, this.getAttribute('data-name'), this.getAttribute('data-code'), this.getAttribute('data-role'), target);
             });
         });
 
-        // Password changes remain disabled until the authenticated Worker endpoint is implemented.
+        // Reset Password Button (server-side; the new password is shown once)
         document.querySelectorAll('.btn-change-user-pass').forEach(btn => {
-            btn.addEventListener('click', function() {
-                showToast('Password परिवर्तन Server API जडान भएपछि मात्र उपलब्ध हुनेछ। Browser मा Password सुरक्षित गरिँदैन।', 'error');
+            btn.addEventListener('click', async function() {
+                const uid = Number(this.getAttribute('data-id'));
+                const name = this.getAttribute('data-name');
+                const code = this.getAttribute('data-code');
+                if (!confirm(`प्रयोगकर्ता '${name}' (${code}) को पासवर्ड Reset गर्ने? उहाँको सबै खुला Session बन्द हुनेछ।`)) return;
+                const newPass = generateStrongPassword();
+                setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
+                try {
+                    await ePalikaDB.resetUserPassword(uid, newPass);
+                    const target = users.find(x => x.id === uid);
+                    showCredentialOnceModal(name, code, target ? target.mobile_number : '', newPass, 'पासवर्ड Reset भयो');
+                } catch (err) {
+                    showToast(firstFieldError(err), 'error');
+                } finally { setBusy(this, false); }
             });
         });
 
         // SMS delivery is disabled until a real, server-side SMS integration exists.
         document.querySelectorAll('.btn-resend-pass').forEach(btn => {
             btn.addEventListener('click', function() {
-                showToast('SMS सेवा जडान गरिएको छैन। कुनै SMS पठाइएको छैन र Password देखाइएको छैन।', 'error');
+                showToast('SMS सेवा जडान गरिएको छैन। कुनै SMS पठाइएको छैन र Password देखाइएको छैन। आवश्यक भए पासवर्ड Reset गर्नुहोस्।', 'error');
             });
         });
 
-        // Delete user button
+        // Disable (soft delete) user button
         document.querySelectorAll('.btn-del-user').forEach(btn => {
-            btn.addEventListener('click', function() {
+            btn.addEventListener('click', async function() {
                 const uid = Number(this.getAttribute('data-id'));
                 const name = this.getAttribute('data-name');
-                if (confirm(`के तपाईं प्रयोगकर्ता '${name}' लाई मेटाउन चाहनुहुन्छ?`)) {
-                    ePalikaDB.deleteUser(uid);
-                    showToast(`प्रयोगकर्ता '${name}' हटाइयो।`, 'success');
+                if (!confirm(`के तपाईं प्रयोगकर्ता '${name}' को खाता निष्क्रिय गर्न चाहनुहुन्छ? (अभिलेख मेटिँदैन, लगईन बन्द हुन्छ)`)) return;
+                setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
+                try {
+                    await ePalikaDB.deleteUser(uid);
+                    showToast(`प्रयोगकर्ता '${name}' निष्क्रिय गरियो।`, 'success');
                     renderSettingsTab();
+                } catch (err) {
+                    showToast(err.message, 'error');
+                    setBusy(this, false);
                 }
             });
         });
     }
 
     // =========================================================================
-    // SUPER ADMIN EXCLUSIVE: ROLE ASSIGNMENT DIALOG
+    // ROLE ASSIGNMENT DIALOG (server enforces who may assign which role)
     // =========================================================================
-    function openRoleAssignmentModal(uid, name, code, currentRoleVal) {
+    function openRoleAssignmentModal(uid, name, code, currentRoleVal, target) {
         const mount = document.getElementById('role-assignment-modal-mount');
         const wards = ePalikaDB.getWards();
+        const isSuperAdmin = getCurrentUserSafe() && getCurrentUserSafe().role === 'Super Admin';
+        const opt = (val, label) => `<option value="${val}" ${currentRoleVal === val ? 'selected' : ''} ${isSuperAdmin || ['Ward User', 'Employee', 'Institution User'].includes(val) ? '' : 'disabled'}>${label}</option>`;
 
         mount.innerHTML = `
             <div class="modal fade show d-block" style="background: rgba(0,0,0,0.6);" tabindex="-1">
@@ -2251,43 +2598,54 @@ document.addEventListener('DOMContentLoaded', function() {
                     <div class="modal-content border-0 shadow-lg">
                         <div class="modal-header bg-danger text-white">
                             <h5 class="modal-title font-devanagari text-white">
-                                <i class="fa-solid fa-shield-halved me-2"></i> भूमिका (Role) तोक्ने प्यानल — Super Admin मात्र
+                                <i class="fa-solid fa-shield-halved me-2"></i> भूमिका (Role) तोक्ने प्यानल
                             </h5>
                             <button type="button" class="btn-close btn-close-white" onclick="document.getElementById('role-assignment-modal-mount').innerHTML='';"></button>
                         </div>
                         <div class="modal-body p-4 bg-light">
                             <div class="p-3 bg-white border rounded mb-3">
-                                <div><strong>कर्मचारी / प्रयोगकर्ता:</strong> <span class="text-primary fw-bold">${name}</span></div>
-                                <div><strong>प्रयोगकर्ता संकेत (User ID):</strong> <code>${code}</code></div>
-                                <div><strong>हालको भूमिका:</strong> <span class="badge bg-secondary">${currentRoleVal}</span></div>
+                                <div><strong>कर्मचारी / प्रयोगकर्ता:</strong> <span class="text-primary fw-bold">${esc(name)}</span></div>
+                                <div><strong>प्रयोगकर्ता संकेत (User ID):</strong> <code>${esc(code)}</code></div>
+                                <div><strong>हालको भूमिका:</strong> <span class="badge bg-secondary">${esc(currentRoleVal)}</span></div>
                             </div>
 
                             <form id="role-change-form">
                                 <div class="mb-3">
                                     <label class="form-label fw-bold text-dark font-devanagari">नयाँ भूमिका (New Role) छनोट गर्नुहोस्:</label>
                                     <select id="modal-select-role" class="form-select form-select-lg fw-bold text-danger border-danger">
-                                        <option value="Super Admin" ${currentRoleVal === 'Super Admin' ? 'selected' : ''}>👑 Super Admin (सुपर एडमिन - सम्पूर्ण प्रणाली नियन्त्रण)</option>
-                                        <option value="Admin" ${currentRoleVal === 'Admin' ? 'selected' : ''}>🏛️ Admin (प्रशासक - CAO / कर्मचारी तथा पालिका व्यवस्थापन)</option>
-                                        <option value="Ward User" ${currentRoleVal === 'Ward User' ? 'selected' : ''}>📍 Ward User (वडा प्रयोगकर्ता - सम्बन्धित वडा मात्र)</option>
-                                        <option value="Employee" ${currentRoleVal === 'Employee' ? 'selected' : ''}>👤 Employee (कर्मचारी - सामान्य शाखा पहुँच)</option>
-                                        <option value="Institution User" ${currentRoleVal === 'Institution User' ? 'selected' : ''}>🌾 Institution User (सहकारी/खानेपानी/वन/संस्था)</option>
+                                        ${opt('Super Admin', '👑 Super Admin (सुपर एडमिन - सम्पूर्ण प्रणाली नियन्त्रण)')}
+                                        ${opt('Admin', '🏛️ Admin (प्रशासक - CAO / कर्मचारी तथा पालिका व्यवस्थापन)')}
+                                        ${opt('Ward User', '📍 Ward User (वडा प्रयोगकर्ता - सम्बन्धित वडा मात्र)')}
+                                        ${opt('Employee', '👤 Employee (कर्मचारी - सामान्य शाखा पहुँच)')}
+                                        ${opt('Institution User', '🌾 Institution User (सहकारी/खानेपानी/वन/संस्था)')}
                                     </select>
                                 </div>
 
                                 <div class="mb-3" id="ward-assign-box" style="display: ${currentRoleVal === 'Ward User' ? 'block' : 'none'};">
                                     <label class="form-label fw-bold text-dark small">कुन वडा कार्यालयको अधिकार दिने?</label>
                                     <select id="modal-select-ward" class="form-select form-select-sm">
-                                        ${wards.map(w => `<option value="${w.id}">वडा नं. ${w.ward_number} - ${w.office_name_ne}</option>`).join('')}
+                                        ${wards.map(w => `<option value="${esc(w.id)}" ${target && Number(target.wardId) === Number(w.id) ? 'selected' : ''}>वडा नं. ${esc(w.ward_number)} - ${esc(w.office_name_ne)}</option>`).join('')}
                                     </select>
                                 </div>
 
+                                <div class="mb-3" id="inst-assign-box" style="display: ${currentRoleVal === 'Institution User' ? 'block' : 'none'};">
+                                    <label class="form-label fw-bold text-dark small">कुन संस्थाको अधिकार दिने?</label>
+                                    <div class="d-flex gap-2">
+                                        <select id="modal-select-inst-cat" class="form-select form-select-sm" style="max-width:160px;">
+                                            <option value="cooperative">सहकारी</option><option value="drinking_water">खानेपानी</option>
+                                            <option value="forest">वन</option><option value="organization">संघसंस्था</option>
+                                        </select>
+                                        <select id="modal-select-inst" class="form-select form-select-sm"><option value="">--</option></select>
+                                    </div>
+                                </div>
+
                                 <div class="alert alert-warning py-2 small mb-0 font-devanagari">
-                                    <i class="fa-solid fa-triangle-exclamation me-1"></i> यो परिवर्तनपछि उक्त कर्मचारीले तोकिएको भूमिका अनुसारका मेनु र अधिकार मात्र प्रयोग गर्न पाउनेछन्।
+                                    <i class="fa-solid fa-triangle-exclamation me-1"></i> यो परिवर्तनपछि उक्त कर्मचारीको खुला Session तुरुन्त बन्द हुन्छ र तोकिएको भूमिका अनुसारका मेनु र अधिकार मात्र प्रयोग गर्न पाउनेछन्।
                                 </div>
 
                                 <div class="mt-4 d-flex justify-content-end gap-2">
                                     <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('role-assignment-modal-mount').innerHTML='';">रद्द गर्नुहोस्</button>
-                                    <button type="submit" class="btn btn-danger btn-sm fw-bold px-3">
+                                    <button type="submit" class="btn btn-danger btn-sm fw-bold px-3" id="btn-role-save">
                                         <i class="fa-solid fa-check me-1"></i> भूमिका सुरक्षित गर्नुहोस्
                                     </button>
                                 </div>
@@ -2300,39 +2658,169 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const roleSelect = document.getElementById('modal-select-role');
         const wardBox = document.getElementById('ward-assign-box');
+        const instBox = document.getElementById('inst-assign-box');
+        const instCat = document.getElementById('modal-select-inst-cat');
+        const instSel = document.getElementById('modal-select-inst');
+        async function loadInst() {
+            instSel.innerHTML = '<option value="">लोड हुँदैछ...</option>';
+            try {
+                const list = await ePalikaDB.getInstitutions(instCat.value);
+                instSel.innerHTML = list.map(i => `<option value="${esc(i.id)}" ${target && Number(target.institutionId) === Number(i.id) ? 'selected' : ''}>${esc(i.name_ne)}</option>`).join('') || '<option value="">कुनै संस्था छैन</option>';
+            } catch (err) { instSel.innerHTML = `<option value="">${esc(err.message)}</option>`; }
+        }
+        if (target && target.institutionCategory) instCat.value = target.institutionCategory;
+        instCat.addEventListener('change', loadInst);
         roleSelect.addEventListener('change', function() {
             wardBox.style.display = this.value === 'Ward User' ? 'block' : 'none';
+            instBox.style.display = this.value === 'Institution User' ? 'block' : 'none';
+            if (this.value === 'Institution User') loadInst();
         });
+        if (currentRoleVal === 'Institution User') loadInst();
 
-        document.getElementById('role-change-form').addEventListener('submit', function(e) {
+        document.getElementById('role-change-form').addEventListener('submit', async function(e) {
             e.preventDefault();
-            const newRole = document.getElementById('modal-select-role').value;
-            const wardId = newRole === 'Ward User' ? Number(document.getElementById('modal-select-ward').value) : null;
-
-            ePalikaDB.updateUserRole(uid, newRole, wardId);
-            mount.innerHTML = '';
-            showToast(`कर्मचारी '${name}' को भूमिका '${newRole}' मा सफलतापूर्वक परिवर्तन भयो!`, 'success');
-            updateHeaderUserDisplay();
-            renderSettingsTab();
+            const btn = document.getElementById('btn-role-save');
+            if (btn.disabled) return;
+            const newRole = roleSelect.value;
+            const body = { role: ROLE_CODE_FROM_DISPLAY[newRole] };
+            if (newRole === 'Ward User') body.ward_id = Number(document.getElementById('modal-select-ward').value) || null;
+            if (newRole === 'Institution User') { body.institution_category = instCat.value; body.institution_id = Number(instSel.value) || null; }
+            setBusy(btn, true);
+            try {
+                await ePalikaDB.updateUser(uid, body);
+                mount.innerHTML = '';
+                showToast(`कर्मचारी '${name}' को भूमिका '${newRole}' मा सफलतापूर्वक परिवर्तन भयो!`, 'success');
+                renderSettingsTab();
+            } catch (err) {
+                showToast(firstFieldError(err), 'error');
+                setBusy(btn, false);
+            }
         });
     }
 
+    /** Shows a freshly set password ONCE. Nothing is stored; no SMS is claimed. */
+    function showCredentialOnceModal(name, code, phone, pass, title) {
+        const mount = document.getElementById('master-quick-modal-mount');
+        mount.innerHTML = `
+            <div class="modal fade show d-block" style="background:rgba(0,0,0,0.6);" tabindex="-1">
+                <div class="modal-dialog modal-dialog-centered">
+                    <div class="modal-content border-0 shadow-lg">
+                        <div class="modal-header bg-success text-white">
+                            <h5 class="modal-title font-devanagari text-white"><i class="fa-solid fa-key me-2"></i> ${esc(title || 'खाता विवरण')}</h5>
+                            <button type="button" class="btn-close btn-close-white" data-close-cred="1"></button>
+                        </div>
+                        <div class="modal-body p-4 text-center">
+                            <h5 class="fw-bold mb-1">${esc(name)}</h5>
+                            ${phone && phone !== '-' ? `<div class="text-muted small mb-3">मोबाईल नं.: <strong>${esc(phone)}</strong></div>` : ''}
+                            <div class="p-3 bg-light border rounded text-start mb-3">
+                                <div class="mb-2"><strong>प्रयोगकर्ता संकेत (Username):</strong> <code class="fs-6 text-primary">${esc(code)}</code></div>
+                                <div><strong>पासवर्ड (Password):</strong> <code class="fs-6 text-danger" id="cred-once-pass">${esc(pass)}</code>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary ms-2 py-0" id="btn-copy-cred"><i class="fa-regular fa-copy"></i></button></div>
+                            </div>
+                            <p class="small text-danger mb-0">
+                                ⚠️ यो पासवर्ड एकपटक मात्र देखाइन्छ र कतै सुरक्षित गरिँदैन। SMS सेवा जडान नभएकाले कुनै SMS पठाइएको छैन – सुरक्षित तरिकाले प्रयोगकर्तालाई दिनुहोस्। पहिलो लगईनपछि पासवर्ड परिवर्तन गर्नुपर्छ।
+                            </p>
+                        </div>
+                        <div class="modal-footer">
+                            <button class="btn btn-secondary btn-sm" data-close-cred="1">बन्द गर्नुहोस्</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+        mount.querySelectorAll('[data-close-cred]').forEach(b => b.addEventListener('click', () => { mount.innerHTML = ''; }));
+        const copy = document.getElementById('btn-copy-cred');
+        if (copy) copy.addEventListener('click', () => {
+            if (navigator.clipboard) navigator.clipboard.writeText(pass).then(() => showToast('पासवर्ड Copy भयो।', 'success'), () => {});
+        });
+    }
     function showPasswordSMSModal() {
         showToast('SMS सेवा जडान गरिएको छैन। Password browser मा वितरण गरिँदैन।', 'error');
     }
 
+    function openChangeOwnPasswordModal() {
+        const mount = document.getElementById('master-quick-modal-mount');
+        mount.innerHTML = `
+            <div class="modal fade show d-block" style="background:rgba(0,0,0,0.6);" tabindex="-1">
+                <div class="modal-dialog modal-dialog-centered">
+                    <div class="modal-content border-0 shadow-lg">
+                        <div class="modal-header bg-navy text-white py-2" style="background:#0f3460;">
+                            <h6 class="modal-title font-devanagari text-white mb-0"><i class="fa-solid fa-key me-2"></i> मेरो पासवर्ड परिवर्तन</h6>
+                            <button type="button" class="btn-close btn-close-white" data-close-own="1"></button>
+                        </div>
+                        <form id="own-pass-form" class="modal-body p-4 bg-light">
+                            <div class="mb-3"><label class="form-label small fw-bold">हालको पासवर्ड:</label>
+                                <input type="password" id="own-pass-current" class="form-control" autocomplete="current-password" required></div>
+                            <div class="mb-3"><label class="form-label small fw-bold">नयाँ पासवर्ड (कम्तीमा १२ अक्षर, अक्षर + अङ्क):</label>
+                                <input type="password" id="own-pass-new" class="form-control" autocomplete="new-password" minlength="12" required></div>
+                            <div class="mb-3"><label class="form-label small fw-bold">नयाँ पासवर्ड पुनः:</label>
+                                <input type="password" id="own-pass-new2" class="form-control" autocomplete="new-password" minlength="12" required></div>
+                            <button type="submit" class="btn btn-primary w-100 fw-bold" id="own-pass-submit">परिवर्तन गर्नुहोस्</button>
+                        </form>
+                    </div>
+                </div>
+            </div>`;
+        mount.querySelectorAll('[data-close-own]').forEach(b => b.addEventListener('click', () => { mount.innerHTML = ''; }));
+        document.getElementById('own-pass-form').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = document.getElementById('own-pass-submit');
+            if (btn.disabled) return;
+            const cur = document.getElementById('own-pass-current').value;
+            const n1 = document.getElementById('own-pass-new').value;
+            const n2 = document.getElementById('own-pass-new2').value;
+            if (n1 !== n2) { showToast('नयाँ पासवर्ड मिलेन।', 'error'); return; }
+            setBusy(btn, true);
+            try {
+                const r = await ePalikaDB.changeOwnPassword(cur, n1);
+                if (r.user) currentUser = mapApiUser(r.user);
+                mount.innerHTML = '';
+                showToast('पासवर्ड परिवर्तन भयो। अन्य सबै Session बन्द गरिएको छ।', 'success');
+            } catch (err) {
+                showToast(firstFieldError(err), 'error');
+                setBusy(btn, false);
+            }
+        });
+    }
+
     // =========================================================================
-    // 3. पालिका प्रोफाइल (PALIKA PROFILE)
+    // 3. पालिका प्रोफाइल (PALIKA PROFILE) – data from D1 via /api/municipality
     // =========================================================================
+    // UAT-3: contact details saved in the profile form were never displayed anywhere.
+    function munContactHtml(mun) {
+        const site = /^https?:\/\//i.test(String(mun.website || '').trim()) ? String(mun.website).trim() : '';
+        const rows = [
+            mun.phone && `<span><i class="fa-solid fa-phone me-1" aria-hidden="true"></i>${esc(mun.phone)}</span>`,
+            mun.email && `<span><i class="fa-solid fa-envelope me-1" aria-hidden="true"></i>${esc(mun.email)}</span>`,
+            mun.website && `<span><i class="fa-solid fa-globe me-1" aria-hidden="true"></i>${site ? `<a href="${esc(site)}" target="_blank" rel="noopener noreferrer">${esc(site)}</a>` : esc(mun.website)}</span>`,
+            (mun.information_officer_name || mun.information_officer_phone) && `<span><i class="fa-solid fa-circle-info me-1" aria-hidden="true"></i>सूचना अधिकारी: ${esc([mun.information_officer_name, mun.information_officer_phone].filter(Boolean).join(', '))}</span>`
+        ].filter(Boolean);
+        return rows.length ? `<div id="mun-contact" class="d-flex flex-wrap justify-content-center gap-3 small mb-2">${rows.join('')}</div>` : '';
+    }
+
     function renderPalikaProfileTab() {
         const mun = ePalikaDB.getMunicipality();
+        if (!mun) {
+            mainContainer.innerHTML = `
+                <div class="alert alert-warning m-4 p-4 font-devanagari">
+                    <h6 class="fw-bold"><i class="fa-solid fa-circle-info me-2"></i>पालिका प्रोफाइल विवरण सर्भरमा उपलब्ध छैन।</h6>
+                    <p class="small mb-2">आधिकारिक विवरण अझै D1 डाटाबेसमा राखिएको छैन वा लोड हुन सकेन। (नमुना/डेमो विवरण देखाइँदैन।)</p>
+                    ${can('municipality.write') ? '<button class="btn btn-sm btn-primary" id="btn-edit-municipality"><i class="fa-solid fa-pen-to-square me-1"></i> विवरण भर्नुहोस्</button>' : ''}
+                    <button class="btn btn-sm btn-outline-secondary ms-1" data-retry-tab="1"><i class="fa-solid fa-rotate-right me-1"></i> पुनः लोड</button>
+                </div>`;
+            const b = document.getElementById('btn-edit-municipality');
+            if (b) b.addEventListener('click', openMunicipalityModal);
+            ePalikaDB.refreshMunicipality().then(m => { if (m && activeTab === 'palika_profile') renderPalikaProfileTab(); }).catch(() => {});
+            return;
+        }
 
         mainContainer.innerHTML = `
-            <div class="gov-panel p-4 mb-4 bg-white text-center">
+            <div class="gov-panel p-4 mb-4 bg-white text-center position-relative">
+                ${can('municipality.write') ? '<button class="btn btn-sm btn-outline-primary position-absolute top-0 end-0 m-3" id="btn-edit-municipality" title="पालिका प्रोफाइल सम्पादन"><i class="fa-solid fa-pen-to-square me-1"></i> सम्पादन</button>' : ''}
                 <div class="brand-epalika mb-2">ePalika.com</div>
-                <h2 class="fw-bold text-navy font-devanagari mb-1">${mun.name_ne}</h2>
-                <div class="text-muted mb-2">${mun.address_ne}, ${mun.district_ne} | ${mun.province_ne}</div>
-                <p class="text-secondary max-w-700 mx-auto small p-3 bg-light rounded">${mun.profile_summary}</p>
+                <h2 class="fw-bold text-navy font-devanagari mb-1">${esc(mun.name_ne)}</h2>
+                <div class="text-muted mb-2">${[[mun.address_ne, mun.district_ne].filter(Boolean).map(esc).join(', '), esc(mun.province_ne)].filter(Boolean).join(' | ')}</div>
+                ${munContactHtml(mun)}
+                <p class="text-secondary max-w-700 mx-auto small p-3 bg-light rounded">${esc(mun.profile_summary)}</p>
             </div>
 
             <div class="gov-panel p-4 mb-4">
@@ -2340,7 +2828,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     <span class="gov-panel-title">
                         <i class="fa-solid fa-file-arrow-down text-primary me-2"></i> विषयगत प्रोफाइल डाउनलोड (Subject-wise Profile Downloads)
                     </span>
-                    <span class="text-muted small">सम्बन्धित विषयगत प्रोफाइल डाउनलोड गर्न क्लिक गर्नुहोस्</span>
+                    <span class="text-muted small">विषयगत प्रोफाइलका फाइल अझै उपलब्ध छैनन्</span>
                 </div>
                 <div class="row g-3">
                     <div class="col-md-4">
@@ -2349,7 +2837,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <h6 class="fw-bold mb-1"><i class="fa-solid fa-wheat-awn text-success me-1"></i> कृषि विकास प्रोफाइल</h6>
                                 <div class="small text-muted">तथ्याङ्क तथा बाली उत्पादन विवरण</div>
                             </div>
-                            <button class="btn btn-sm btn-outline-primary" onclick="alert('कृषि विकास प्रोफाइल डाउनलोड हुँदैछ...');">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="फाइल अझै उपलब्ध छैन" aria-label="फाइल अझै उपलब्ध छैन">
                                 <i class="fa-solid fa-download"></i>
                             </button>
                         </div>
@@ -2360,7 +2848,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <h6 class="fw-bold mb-1"><i class="fa-solid fa-heart-pulse text-danger me-1"></i> स्वास्थ्य सेवा प्रोफाइल</h6>
                                 <div class="small text-muted">अस्पताल, स्वास्थ्य चौकी तथा जनशक्ति</div>
                             </div>
-                            <button class="btn btn-sm btn-outline-primary" onclick="alert('स्वास्थ्य सेवा प्रोफाइल डाउनलोड हुँदैछ...');">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="फाइल अझै उपलब्ध छैन" aria-label="फाइल अझै उपलब्ध छैन">
                                 <i class="fa-solid fa-download"></i>
                             </button>
                         </div>
@@ -2371,7 +2859,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <h6 class="fw-bold mb-1"><i class="fa-solid fa-road text-secondary me-1"></i> पूर्वाधार विकास प्रोफाइल</h6>
                                 <div class="small text-muted">सडक, पुल, भवन र सहरी योजना</div>
                             </div>
-                            <button class="btn btn-sm btn-outline-primary" onclick="alert('पूर्वाधार विकास प्रोफाइल डाउनलोड हुँदैछ...');">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="फाइल अझै उपलब्ध छैन" aria-label="फाइल अझै उपलब्ध छैन">
                                 <i class="fa-solid fa-download"></i>
                             </button>
                         </div>
@@ -2382,7 +2870,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <h6 class="fw-bold mb-1"><i class="fa-solid fa-tree text-success me-1"></i> वन तथा वातावरण प्रोफाइल</h6>
                                 <div class="small text-muted">सामुदायिक वन तथा जलाधार संरक्षण</div>
                             </div>
-                            <button class="btn btn-sm btn-outline-primary" onclick="alert('वन तथा वातावरण प्रोफाइल डाउनलोड हुँदैछ...');">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="फाइल अझै उपलब्ध छैन" aria-label="फाइल अझै उपलब्ध छैन">
                                 <i class="fa-solid fa-download"></i>
                             </button>
                         </div>
@@ -2393,7 +2881,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <h6 class="fw-bold mb-1"><i class="fa-solid fa-handshake-angle text-teal me-1"></i> सहकारी संस्था प्रोफाइल</h6>
                                 <div class="small text-muted">बचत तथा कृषि सहकारी पुँजी विश्लेषण</div>
                             </div>
-                            <button class="btn btn-sm btn-outline-primary" onclick="alert('सहकारी प्रोफाइल डाउनलोड हुँदैछ...');">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="फाइल अझै उपलब्ध छैन" aria-label="फाइल अझै उपलब्ध छैन">
                                 <i class="fa-solid fa-download"></i>
                             </button>
                         </div>
@@ -2404,7 +2892,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <h6 class="fw-bold mb-1"><i class="fa-solid fa-graduation-cap text-primary me-1"></i> शिक्षा तथा सामाजिक विकास</h6>
                                 <div class="small text-muted">विद्यालय, विद्यार्थी तथा साक्षरता दर</div>
                             </div>
-                            <button class="btn btn-sm btn-outline-primary" onclick="alert('शिक्षा प्रोफाइल डाउनलोड हुँदैछ...');">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="फाइल अझै उपलब्ध छैन" aria-label="फाइल अझै उपलब्ध छैन">
                                 <i class="fa-solid fa-download"></i>
                             </button>
                         </div>
@@ -2417,35 +2905,103 @@ document.addEventListener('DOMContentLoaded', function() {
                 <div class="col-md-4">
                     <div class="p-3 border rounded bg-white text-center">
                         <div class="badge bg-primary mb-2">नगर प्रमुख (Mayor)</div>
-                        <h5 class="fw-bold text-dark">${mun.mayor_name}</h5>
-                        <div class="text-primary fw-semibold"><i class="fa-solid fa-phone me-1"></i> ${mun.mayor_phone}</div>
+                        <h5 class="fw-bold text-dark">${esc(mun.mayor_name || '-')}</h5>
+                        <div class="text-primary fw-semibold"><i class="fa-solid fa-phone me-1"></i> ${esc(mun.mayor_phone || '-')}</div>
                     </div>
                 </div>
                 <div class="col-md-4">
                     <div class="p-3 border rounded bg-white text-center">
                         <div class="badge bg-danger mb-2">उप-प्रमुख (Deputy Mayor)</div>
-                        <h5 class="fw-bold text-dark">${mun.deputy_mayor_name}</h5>
-                        <div class="text-danger fw-semibold"><i class="fa-solid fa-phone me-1"></i> ${mun.deputy_mayor_phone}</div>
+                        <h5 class="fw-bold text-dark">${esc(mun.deputy_mayor_name || '-')}</h5>
+                        <div class="text-danger fw-semibold"><i class="fa-solid fa-phone me-1"></i> ${esc(mun.deputy_mayor_phone || '-')}</div>
                     </div>
                 </div>
                 <div class="col-md-4">
                     <div class="p-3 border rounded bg-white text-center">
                         <div class="badge bg-secondary mb-2">प्रमुख प्रशासकीय अधिकृत (CAO)</div>
-                        <h5 class="fw-bold text-dark">${mun.chief_officer_name}</h5>
-                        <div class="text-dark fw-semibold"><i class="fa-solid fa-phone me-1"></i> ${mun.chief_officer_phone}</div>
+                        <h5 class="fw-bold text-dark">${esc(mun.chief_officer_name || '-')}</h5>
+                        <div class="text-dark fw-semibold"><i class="fa-solid fa-phone me-1"></i> ${esc(mun.chief_officer_phone || '-')}</div>
                     </div>
                 </div>
             </div>
         `;
+        const b = document.getElementById('btn-edit-municipality');
+        if (b) b.addEventListener('click', openMunicipalityModal);
     }
 
-    // =========================================================================
-    // 4. वडा कार्यालय (WARD OFFICES)
+    const MUNICIPALITY_FORM_FIELDS = [
+        ['name_ne', 'पालिकाको नाम (नेपाली)'], ['name_en', 'पालिकाको नाम (English)'],
+        ['district_ne', 'जिल्ला (नेपाली)'], ['district_en', 'जिल्ला (English)'],
+        ['province_ne', 'प्रदेश (नेपाली)'], ['province_en', 'प्रदेश (English)'],
+        ['address_ne', 'ठेगाना'], ['phone', 'फोन'], ['email', 'ई-मेल'], ['website', 'वेबसाइट'],
+        ['mayor_name', 'नगर प्रमुख'], ['mayor_phone', 'नगर प्रमुखको फोन'],
+        ['deputy_mayor_name', 'उप-प्रमुख'], ['deputy_mayor_phone', 'उप-प्रमुखको फोन'],
+        ['chief_officer_name', 'प्रमुख प्रशासकीय अधिकृत'], ['chief_officer_phone', 'प्रमुख प्रशासकीय अधिकृतको फोन'],
+        ['information_officer_name', 'सूचना अधिकारी'], ['information_officer_phone', 'सूचना अधिकारीको फोन']
+    ];
+
+    function openMunicipalityModal() {
+        const mount = document.getElementById('ward-modal-mount');
+        if (!mount) return;
+        const mun = ePalikaDB.getMunicipality() || {};
+        mount.innerHTML = `
+            <div class="modal fade show d-block" style="background:rgba(0,0,0,0.55);" tabindex="-1">
+                <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable">
+                    <div class="modal-content border-0 shadow-lg">
+                        <div class="modal-header bg-primary text-white py-2 px-3">
+                            <h5 class="modal-title font-devanagari text-white m-0 fs-6"><i class="fa-solid fa-landmark me-2"></i> पालिका प्रोफाइल सम्पादन</h5>
+                            <button type="button" class="btn-close btn-close-white" data-close-mun="1"></button>
+                        </div>
+                        <form id="mun-edit-form" class="d-flex flex-column overflow-hidden">
+                            <div class="modal-body p-4 bg-light"><div class="row g-3">
+                                ${MUNICIPALITY_FORM_FIELDS.map(([k, label]) => `
+                                    <div class="col-md-6">
+                                        <label class="form-label font-devanagari small fw-bold text-dark">${label}:</label>
+                                        <input type="text" name="${k}" class="form-control form-control-sm" value="${esc(mun[k])}" maxlength="300">
+                                    </div>`).join('')}
+                                <div class="col-12">
+                                    <label class="form-label font-devanagari small fw-bold text-dark">पालिकाको संक्षिप्त परिचय:</label>
+                                    <textarea name="profile_summary" class="form-control form-control-sm" rows="4" maxlength="5000">${esc(mun.profile_summary)}</textarea>
+                                </div>
+                            </div></div>
+                            <div class="modal-footer bg-white py-2 px-3">
+                                <button type="button" class="btn btn-sm btn-secondary" data-close-mun="1">रद्द गर्नुहोस्</button>
+                                <button type="submit" class="btn btn-sm btn-primary fw-bold px-3" id="btn-mun-save"><i class="fa-solid fa-floppy-disk me-1"></i> सुरक्षित गर्नुहोस्</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </div>`;
+        mount.querySelectorAll('[data-close-mun]').forEach(b => b.addEventListener('click', () => { mount.innerHTML = ''; }));
+        document.getElementById('mun-edit-form').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = document.getElementById('btn-mun-save');
+            if (btn.disabled) return;
+            const fd = new FormData(this);
+            const data = {};
+            MUNICIPALITY_FORM_FIELDS.forEach(([k]) => { data[k] = String(fd.get(k) || '').trim(); });
+            data.profile_summary = String(fd.get('profile_summary') || '').trim();
+            setBusy(btn, true);
+            try {
+                await ePalikaDB.updateMunicipality(data);
+                mount.innerHTML = '';
+                showToast('पालिका प्रोफाइल अद्यावधिक भयो।', 'success');
+                renderPalikaProfileTab();
+            } catch (err) {
+                showToast(firstFieldError(err), 'error');
+                setBusy(btn, false);
+            }
+        });
+    }
+
     // =========================================================================
     // 4. WARDS MODULE (वडा कार्यालयहरू - पूर्ण सम्पादन, हटाउने र नयाँ थप्ने सुविधा)
     // =========================================================================
     function renderWardsTab() {
         const wards = ePalikaDB.getWards();
+        const canManage = can('wards.manage');
+        const user = getCurrentUserSafe();
+        const canEditWard = w => can('wards.manage') || (can('wards.write') && user && Number(user.wardId) === Number(w.id));
 
         mainContainer.innerHTML = `
             <div class="gov-panel p-3 mb-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
@@ -2453,9 +3009,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     <i class="fa-solid fa-map-location-dot me-2"></i> बाणगंगा नगरपालिकाका वडा कार्यालयहरू (${wards.length > 0 ? `वडा १-${wards.length}` : 'सूची'})
                 </h5>
                 <div class="d-flex align-items-center gap-2">
-                    <button class="btn btn-sm btn-success fw-bold font-devanagari px-3" onclick="window.openWardModal()">
+                    ${canManage ? `<button class="btn btn-sm btn-success fw-bold font-devanagari px-3" onclick="window.openWardModal()">
                         <i class="fa-solid fa-plus me-1"></i> नयाँ वडा थप्नुहोस् (New Ward)
-                    </button>
+                    </button>` : ''}
                     <button class="btn btn-sm btn-outline-secondary font-devanagari" onclick="window.print()">
                         <i class="fa-solid fa-print me-1"></i> प्रिन्ट
                     </button>
@@ -2468,27 +3024,27 @@ document.addEventListener('DOMContentLoaded', function() {
                         <div class="p-3 border rounded bg-white h-100 shadow-sm d-flex flex-column justify-content-between">
                             <div>
                                 <div class="d-flex justify-content-between align-items-center mb-2">
-                                    <span class="badge bg-primary font-devanagari">वडा नं. ${w.ward_number}</span>
-                                    <span class="text-muted small">जनसंख्या: ${w.population ? Number(w.population).toLocaleString('ne-NP') : '-'}</span>
+                                    <span class="badge bg-primary font-devanagari">वडा नं. ${esc(w.ward_number)}</span>
+                                    <span class="text-muted small">जनसंख्या: ${w.population ? esc(Number(w.population).toLocaleString('ne-NP')) : '-'}</span>
                                 </div>
-                                <h6 class="fw-bold text-dark mb-2">${w.office_name_ne}</h6>
-                                <div class="small text-muted mb-2"><i class="fa-solid fa-location-dot text-danger me-1"></i> ${w.address || '-'}</div>
+                                <h6 class="fw-bold text-dark mb-2">${esc(w.office_name_ne)}</h6>
+                                <div class="small text-muted mb-2"><i class="fa-solid fa-location-dot text-danger me-1"></i> ${esc(w.address || '-')}</div>
                                 <div class="small p-2 bg-light rounded mb-2">
-                                    <div><strong>अध्यक्ष:</strong> ${w.chairperson_name || '-'} <span class="font-monospace">(${w.chairperson_phone || '-'})</span></div>
-                                    <div><strong>सचिव:</strong> ${w.secretary_name || '-'} <span class="font-monospace">(${w.secretary_phone || '-'})</span></div>
-                                    ${w.contact_number ? `<div class="mt-1 text-muted"><strong>कार्यालय सम्पर्क:</strong> <span class="font-monospace">${w.contact_number}</span></div>` : ''}
+                                    <div><strong>अध्यक्ष:</strong> ${esc(w.chairperson_name || '-')} <span class="font-monospace">(${esc(w.chairperson_phone || '-')})</span></div>
+                                    <div><strong>सचिव:</strong> ${esc(w.secretary_name || '-')} <span class="font-monospace">(${esc(w.secretary_phone || '-')})</span></div>
+                                    ${w.contact_number ? `<div class="mt-1 text-muted"><strong>कार्यालय सम्पर्क:</strong> <span class="font-monospace">${esc(w.contact_number)}</span></div>` : ''}
                                 </div>
                                 <div class="small fw-semibold text-primary">
-                                    <i class="fa-solid fa-users me-1"></i> कर्मचारी संख्या: ${w.employees_count || 0}
+                                    <i class="fa-solid fa-users me-1"></i> कर्मचारी संख्या: ${esc(w.employees_count || 0)}
                                 </div>
                             </div>
                             <div class="border-top pt-2 mt-3 d-flex justify-content-end gap-2">
-                                <button class="btn btn-sm btn-outline-primary py-1 px-2 font-devanagari" onclick="window.openWardModal(${w.id})" title="वडा विवरण सम्पादन गर्नुहोस्">
+                                ${canEditWard(w) ? `<button class="btn btn-sm btn-outline-primary py-1 px-2 font-devanagari" onclick="window.openWardModal(${Number(w.id)})" title="वडा विवरण सम्पादन गर्नुहोस्">
                                     <i class="fa-solid fa-pen-to-square me-1"></i> सम्पादन (Edit)
-                                </button>
-                                <button class="btn btn-sm btn-outline-danger py-1 px-2 font-devanagari" onclick="window.deleteWardItem(${w.id}, ${w.ward_number})" title="वडा हटाउनुहोस्">
+                                </button>` : ''}
+                                ${canManage ? `<button class="btn btn-sm btn-outline-danger py-1 px-2 font-devanagari" onclick="window.deleteWardItem(${Number(w.id)}, ${Number(w.ward_number)})" title="वडा हटाउनुहोस्">
                                     <i class="fa-solid fa-trash me-1"></i> हटाउनुहोस् (Delete)
-                                </button>
+                                </button>` : ''}
                             </div>
                         </div>
                     </div>
@@ -2510,10 +3066,12 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const ward = wardId ? ePalikaDB.getWardById(wardId) : null;
         const isEdit = !!ward;
+        const isWardUser = !can('wards.manage');
 
         // Suggested next ward number
         const allWards = ePalikaDB.getWards();
-        const nextWardNum = allWards.length > 0 ? Math.max(...allWards.map(w => w.ward_number)) + 1 : 1;
+        const nextWardNum = allWards.length > 0 ? Math.max(...allWards.map(w => Number(w.ward_number) || 0)) + 1 : 1;
+        const v = (k, fallback = '') => esc(ward && ward[k] !== null && ward[k] !== undefined ? ward[k] : fallback);
 
         mount.innerHTML = `
             <div class="modal fade show d-block" style="background:rgba(0,0,0,0.55);" tabindex="-1">
@@ -2522,61 +3080,61 @@ document.addEventListener('DOMContentLoaded', function() {
                         <div class="modal-header ${isEdit ? 'bg-primary' : 'bg-success'} text-white py-2 px-3">
                             <h5 class="modal-title font-devanagari text-white m-0 fs-6">
                                 <i class="fa-solid ${isEdit ? 'fa-pen-to-square' : 'fa-plus'} me-2"></i>
-                                ${isEdit ? `वडा नं. ${ward.ward_number} कार्यालय विवरण सम्पादन (Edit Ward)` : 'नयाँ वडा कार्यालय दर्ता (Add New Ward)'}
+                                ${isEdit ? `वडा नं. ${esc(ward.ward_number)} कार्यालय विवरण सम्पादन (Edit Ward)` : 'नयाँ वडा कार्यालय दर्ता (Add New Ward)'}
                             </h5>
                             <button type="button" class="btn-close btn-close-white" onclick="document.getElementById('ward-modal-mount').innerHTML='';"></button>
                         </div>
                         <form id="ward-edit-form">
-                            <input type="hidden" name="id" value="${ward ? ward.id : ''}">
+                            <input type="hidden" name="id" value="${ward ? Number(ward.id) : ''}">
                             <div class="modal-body p-4 bg-light">
                                 <div class="row g-3">
                                     <div class="col-md-3">
                                         <label class="form-label font-devanagari small fw-bold text-dark">वडा नं. (Ward No): <span class="text-danger">*</span></label>
-                                        <input type="number" name="ward_number" class="form-control form-control-sm" value="${ward ? ward.ward_number : nextWardNum}" required min="1" max="99">
+                                        <input type="number" name="ward_number" class="form-control form-control-sm" value="${ward ? v('ward_number') : nextWardNum}" required min="1" max="99" ${isWardUser ? 'readonly' : ''}>
                                     </div>
                                     <div class="col-md-9">
                                         <label class="form-label font-devanagari small fw-bold text-dark">वडा कार्यालयको नाम: <span class="text-danger">*</span></label>
-                                        <input type="text" name="office_name_ne" id="ward_office_name_ne" class="form-control form-control-sm font-devanagari" value="${ward ? ward.office_name_ne : `वडा नं. ${nextWardNum} कार्यालय`}" required placeholder="उदा: वडा नं. १ कार्यालय">
+                                        <input type="text" name="office_name_ne" id="ward_office_name_ne" class="form-control form-control-sm font-devanagari" value="${ward ? v('office_name_ne') : `वडा नं. ${nextWardNum} कार्यालय`}" required maxlength="200" placeholder="उदा: वडा नं. १ कार्यालय">
                                     </div>
 
                                     <div class="col-md-6">
                                         <label class="form-label font-devanagari small fw-bold text-dark"><i class="fa-solid fa-location-dot text-danger me-1"></i> ठेगाना / स्थान (Address):</label>
-                                        <input type="text" name="address" id="ward_address" class="form-control form-control-sm font-devanagari" value="${ward && ward.address ? ward.address : ''}" placeholder="उदा: उत्तमनगर">
+                                        <input type="text" name="address" id="ward_address" class="form-control form-control-sm font-devanagari" value="${v('address')}" maxlength="300" placeholder="उदा: उत्तमनगर">
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label font-devanagari small fw-bold text-dark">जनसंख्या (Population):</label>
-                                        <input type="number" name="population" class="form-control form-control-sm" value="${ward && ward.population ? ward.population : ''}" placeholder="उदा: 6850">
+                                        <input type="number" name="population" class="form-control form-control-sm" value="${v('population')}" min="0" placeholder="उदा: 6850">
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label font-devanagari small fw-bold text-dark">कार्यालय फोन नं:</label>
-                                        <input type="text" name="contact_number" class="form-control form-control-sm font-monospace" value="${ward && ward.contact_number ? ward.contact_number : ''}" placeholder="उदा: ०७६-५५१००१">
+                                        <input type="text" name="contact_number" class="form-control form-control-sm font-monospace" value="${v('contact_number')}" maxlength="50" placeholder="उदा: ०७६-५५१००१">
                                     </div>
 
                                     <div class="col-12"><hr class="my-1 text-muted"></div>
 
                                     <div class="col-md-6">
                                         <label class="form-label font-devanagari small fw-bold text-dark"><i class="fa-solid fa-user-tie text-primary me-1"></i> वडा अध्यक्षको नाम:</label>
-                                        <input type="text" name="chairperson_name" id="ward_chairperson_name" class="form-control form-control-sm font-devanagari" value="${ward && ward.chairperson_name ? ward.chairperson_name : ''}" placeholder="अध्यक्षको नाम (उदा: संजु थारु)">
+                                        <input type="text" name="chairperson_name" id="ward_chairperson_name" class="form-control form-control-sm font-devanagari" value="${v('chairperson_name')}" maxlength="200" placeholder="अध्यक्षको नाम">
                                     </div>
                                     <div class="col-md-6">
                                         <label class="form-label font-devanagari small fw-bold text-dark"><i class="fa-solid fa-phone text-primary me-1"></i> अध्यक्षको मोबाईल नं:</label>
-                                        <input type="text" name="chairperson_phone" class="form-control form-control-sm font-monospace" value="${ward && ward.chairperson_phone ? ward.chairperson_phone : ''}" placeholder="उदा: 9857010001">
+                                        <input type="text" name="chairperson_phone" class="form-control form-control-sm font-monospace" value="${v('chairperson_phone')}" maxlength="50" placeholder="उदा: 98XXXXXXXX">
                                     </div>
 
                                     <div class="col-md-6">
                                         <label class="form-label font-devanagari small fw-bold text-dark"><i class="fa-solid fa-user-pen text-secondary me-1"></i> वडा सचिवको नाम:</label>
-                                        <input type="text" name="secretary_name" id="ward_secretary_name" class="form-control form-control-sm font-devanagari" value="${ward && ward.secretary_name ? ward.secretary_name : ''}" placeholder="सचिवको नाम (उदा: रामचन्द्र भुसाल)">
+                                        <input type="text" name="secretary_name" id="ward_secretary_name" class="form-control form-control-sm font-devanagari" value="${v('secretary_name')}" maxlength="200" placeholder="सचिवको नाम">
                                     </div>
                                     <div class="col-md-6">
                                         <label class="form-label font-devanagari small fw-bold text-dark"><i class="fa-solid fa-phone text-secondary me-1"></i> सचिवको मोबाईल नं:</label>
-                                        <input type="text" name="secretary_phone" class="form-control form-control-sm font-monospace" value="${ward && ward.secretary_phone ? ward.secretary_phone : ''}" placeholder="उदा: 9857020001">
+                                        <input type="text" name="secretary_phone" class="form-control form-control-sm font-monospace" value="${v('secretary_phone')}" maxlength="50" placeholder="उदा: 98XXXXXXXX">
                                     </div>
                                 </div>
                             </div>
                             <div class="modal-footer bg-white py-2 px-3 d-flex justify-content-between">
                                 <div>
-                                    ${isEdit ? `
-                                        <button type="button" class="btn btn-sm btn-outline-danger font-devanagari" onclick="window.deleteWardItem(${ward.id}, ${ward.ward_number})">
+                                    ${isEdit && can('wards.manage') ? `
+                                        <button type="button" class="btn btn-sm btn-outline-danger font-devanagari" onclick="window.deleteWardItem(${Number(ward.id)}, ${Number(ward.ward_number)})">
                                             <i class="fa-solid fa-trash me-1"></i> यो वडा हटाउनुहोस् (Delete)
                                         </button>
                                     ` : ''}
@@ -2585,7 +3143,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <button type="button" class="btn btn-sm btn-secondary font-devanagari" onclick="document.getElementById('ward-modal-mount').innerHTML='';">
                                         रद्द गर्नुहोस्
                                     </button>
-                                    <button type="submit" class="btn btn-sm btn-primary font-devanagari fw-bold px-3">
+                                    <button type="submit" class="btn btn-sm btn-primary font-devanagari fw-bold px-3" id="btn-ward-save">
                                         <i class="fa-solid fa-floppy-disk me-1"></i> सुरक्षित गर्नुहोस् (Save)
                                     </button>
                                 </div>
@@ -2597,62 +3155,88 @@ document.addEventListener('DOMContentLoaded', function() {
         `;
 
         // Attach live Nepali Unicode transliteration to Nepali fields
-        if (window.ePalikaUnicode) {
+        // (fixed: the library is exposed as window.NepaliUnicode, not window.ePalikaUnicode)
+        if (window.NepaliUnicode) {
             ['ward_office_name_ne', 'ward_address', 'ward_chairperson_name', 'ward_secretary_name'].forEach(id => {
                 const el = document.getElementById(id);
-                if (el) window.ePalikaUnicode.attach(el);
+                if (el) window.NepaliUnicode.attach(el, { showToggle: false, enabled: true });
             });
         }
 
         // Form submit handler
         const form = document.getElementById('ward-edit-form');
-        form.addEventListener('submit', function(e) {
+        form.addEventListener('submit', async function(e) {
             e.preventDefault();
+            const btn = document.getElementById('btn-ward-save');
+            if (btn.disabled) return;
             const formData = new FormData(form);
+            const t = k => (formData.get(k) ? String(formData.get(k)).trim() : '');
             const data = {
                 id: formData.get('id') ? Number(formData.get('id')) : null,
                 ward_number: Number(formData.get('ward_number')),
-                office_name_ne: formData.get('office_name_ne') ? formData.get('office_name_ne').trim() : '',
-                address: formData.get('address') ? formData.get('address').trim() : '',
-                population: Number(formData.get('population')) || 0,
-                contact_number: formData.get('contact_number') ? formData.get('contact_number').trim() : '',
-                chairperson_name: formData.get('chairperson_name') ? formData.get('chairperson_name').trim() : '',
-                chairperson_phone: formData.get('chairperson_phone') ? formData.get('chairperson_phone').trim() : '',
-                secretary_name: formData.get('secretary_name') ? formData.get('secretary_name').trim() : '',
-                secretary_phone: formData.get('secretary_phone') ? formData.get('secretary_phone').trim() : ''
+                office_name_ne: t('office_name_ne'),
+                address: t('address'),
+                population: t('population') === '' ? null : Number(t('population')),
+                contact_number: t('contact_number'),
+                chairperson_name: t('chairperson_name'),
+                chairperson_phone: t('chairperson_phone'),
+                secretary_name: t('secretary_name'),
+                secretary_phone: t('secretary_phone')
             };
+            if (isWardUser) delete data.ward_number;
 
-            ePalikaDB.saveWard(data);
-            mount.innerHTML = '';
-            showToast(`वडा नं. ${data.ward_number} को विवरण सफलतापूर्वक सुरक्षित गरियो।`, 'success');
-            renderWardsTab();
+            setBusy(btn, true);
+            try {
+                await ePalikaDB.saveWard(data);
+                mount.innerHTML = '';
+                showToast(`वडा नं. ${data.ward_number || (ward && ward.ward_number) || ''} को विवरण सफलतापूर्वक सुरक्षित गरियो।`, 'success');
+                renderWardsTab();
+            } catch (err) {
+                showToast(firstFieldError(err), 'error');
+                setBusy(btn, false);
+            }
         });
     };
 
-    window.deleteWardItem = function(wardId, wardNumber) {
-        if (confirm(`के तपाईं निश्चित रूपमा वडा नं. ${wardNumber} को सम्पूर्ण अभिलेख हटाउन (Delete गर्न) चाहनुहुन्छ?`)) {
-            const success = ePalikaDB.deleteWard(wardId);
-            if (success) {
-                const mount = document.getElementById('ward-modal-mount');
-                if (mount) mount.innerHTML = '';
-                showToast(`वडा नं. ${wardNumber} सफलतापूर्वक हटाइयो।`, 'info');
-                renderWardsTab();
-            }
+    window.deleteWardItem = async function(wardId, wardNumber) {
+        if (!confirm(`के तपाईं निश्चित रूपमा वडा नं. ${wardNumber} को सम्पूर्ण अभिलेख हटाउन (Delete गर्न) चाहनुहुन्छ?`)) return;
+        try {
+            await ePalikaDB.deleteWard(wardId);
+            const mount = document.getElementById('ward-modal-mount');
+            if (mount) mount.innerHTML = '';
+            showToast(`वडा नं. ${wardNumber} सफलतापूर्वक हटाइयो।`, 'info');
+            renderWardsTab();
+        } catch (err) {
+            showToast(err.message, 'error');
         }
     };
 
     // =========================================================================
-    // 5. INSTITUTIONS (सहकारी, खानेपानी, वन, संघसंस्था)
+    // 5. INSTITUTIONS (सहकारी, खानेपानी, वन, संघसंस्था) – D1 tables via /api/institutions
     // =========================================================================
-    function renderInstitutionTab(categoryKey, categoryName) {
-        const institutions = ePalikaDB.getInstitutions(categoryKey);
+    let institutionCache = { category: null, items: [] };
+
+    async function renderInstitutionTab(categoryKey, categoryName) {
+        mainContainer.innerHTML = loadingHtml();
+        let institutions;
+        try {
+            institutions = await ePalikaDB.getInstitutions(categoryKey);
+        } catch (err) {
+            mainContainer.innerHTML = errorPanelHtml(`${categoryName} संस्था विवरण लोड गर्दा त्रुटि भयो`, err);
+            return;
+        }
+        if (activeTab !== categoryKey) return;
+        institutionCache = { category: categoryKey, name: categoryName, items: institutions };
+        const canWrite = can('institutions.write');
+        const canCreate = canWrite && (getCurrentUserSafe() || {}).role !== 'Institution User';
+        const canDelete = can('institutions.delete');
 
         mainContainer.innerHTML = `
             <div class="gov-panel p-3 mb-3 d-flex justify-content-between align-items-center">
-                <h5 class="fw-bold text-navy m-0"><i class="fa-solid fa-building me-2"></i> दर्ता ${categoryName} संस्था अभिलेख</h5>
+                <h5 class="fw-bold text-navy m-0"><i class="fa-solid fa-building me-2"></i> दर्ता ${esc(categoryName)} संस्था अभिलेख</h5>
                 <div>
-                    <button class="btn btn-sm btn-success me-1" onclick="exportEmployeesToCSV()"><i class="fa-solid fa-file-excel"></i> Excel</button>
-                    <button class="btn btn-sm btn-primary" onclick="alert('नयाँ संस्था दर्ता फारम चाँडै उपलब्ध हुनेछ।');"><i class="fa-solid fa-plus"></i> नयाँ संस्था थप</button>
+                    <button class="btn btn-sm btn-success me-1" id="btn-inst-export"><i class="fa-solid fa-file-excel"></i> Excel</button>
+                    ${canCreate ? '<button class="btn btn-sm btn-primary" id="btn-inst-new"><i class="fa-solid fa-plus"></i> नयाँ संस्था थप</button>' : ''}
                 </div>
             </div>
 
@@ -2669,29 +3253,147 @@ document.addEventListener('DOMContentLoaded', function() {
                             <th>सदस्य संख्या</th>
                             <th>पुँजी लगानी (रू)</th>
                             <th>स्थिति</th>
+                            ${canWrite || canDelete ? '<th>कार्य</th>' : ''}
                         </tr>
                     </thead>
                     <tbody>
                         ${institutions.map((inst, i) => `
                             <tr>
                                 <td>${i + 1}</td>
-                                <td><span class="badge bg-light text-dark border">${inst.reg_number}</span></td>
-                                <td class="fw-bold text-primary">${inst.name_ne}</td>
-                                <td>${inst.address}</td>
-                                <td>${inst.contact_person}</td>
-                                <td>${inst.contact_phone}</td>
-                                <td>${inst.members_count}</td>
-                                <td class="fw-semibold">${inst.capital_investment ? inst.capital_investment.toLocaleString('ne-NP') : '-'}</td>
-                                <td><span class="badge bg-success-subtle text-success">सक्रिय</span></td>
+                                <td><span class="badge bg-light text-dark border">${esc(inst.reg_number || '-')}</span></td>
+                                <td class="fw-bold text-primary">${esc(inst.name_ne)}</td>
+                                <td>${esc(inst.address || '-')}</td>
+                                <td>${esc(inst.contact_person || '-')}</td>
+                                <td>${esc(inst.contact_phone || '-')}</td>
+                                <td>${esc(inst.members_count ?? '-')}</td>
+                                <td class="fw-semibold">${inst.capital_investment ? esc(Number(inst.capital_investment).toLocaleString('ne-NP')) : '-'}</td>
+                                <td>${inst.status === 'inactive' ? '<span class="badge bg-secondary-subtle text-dark">निष्क्रिय</span>' : '<span class="badge bg-success-subtle text-success">सक्रिय</span>'}</td>
+                                ${canWrite || canDelete ? `<td class="text-nowrap">
+                                    ${canWrite ? `<button class="btn btn-sm btn-outline-primary py-0 px-2 btn-inst-edit" data-id="${Number(inst.id)}" title="सम्पादन"><i class="fa-solid fa-pen-to-square"></i></button>` : ''}
+                                    ${canDelete ? `<button class="btn btn-sm btn-outline-danger py-0 px-2 btn-inst-del" data-id="${Number(inst.id)}" title="हटाउनुहोस्"><i class="fa-solid fa-trash"></i></button>` : ''}
+                                </td>` : ''}
                             </tr>
                         `).join('')}
+                        ${institutions.length === 0 ? `<tr><td colspan="10" class="text-center text-muted py-4 font-devanagari">कुनै संस्था दर्ता गरिएको छैन।</td></tr>` : ''}
                     </tbody>
                 </table>
             </div>
         `;
+
+        document.getElementById('btn-inst-export').addEventListener('click', () => exportInstitutionsToCSV(categoryKey, categoryName, institutions));
+        const btnNew = document.getElementById('btn-inst-new');
+        if (btnNew) btnNew.addEventListener('click', () => openInstitutionModal(categoryKey, categoryName, null));
+        mainContainer.querySelectorAll('.btn-inst-edit').forEach(b => b.addEventListener('click', function() {
+            openInstitutionModal(categoryKey, categoryName, institutions.find(x => Number(x.id) === Number(this.getAttribute('data-id'))));
+        }));
+        mainContainer.querySelectorAll('.btn-inst-del').forEach(b => b.addEventListener('click', async function() {
+            const inst = institutions.find(x => Number(x.id) === Number(this.getAttribute('data-id')));
+            if (!inst || !confirm(`के तपाईं '${inst.name_ne}' को अभिलेख हटाउन चाहनुहुन्छ?`)) return;
+            setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
+            try {
+                await ePalikaDB.deleteInstitution(categoryKey, inst.id);
+                showToast(`'${inst.name_ne}' हटाइयो।`, 'info');
+                renderInstitutionTab(categoryKey, categoryName);
+            } catch (err) { showToast(err.message, 'error'); setBusy(this, false); }
+        }));
     }
 
-    // Quick Master Dropdown Modal (Add & Delete Options - Point 1 & 2)
+    function openInstitutionModal(categoryKey, categoryName, inst) {
+        const mount = document.getElementById('ward-modal-mount');
+        if (!mount) return;
+        const isEdit = !!inst;
+        const limited = (getCurrentUserSafe() || {}).role === 'Institution User';
+        const user = getCurrentUserSafe() || {};
+        const wards = ePalikaDB.getWards().filter(w => user.role !== 'Ward User' || Number(w.id) === Number(user.wardId));
+        const v = k => esc(inst && inst[k] !== null && inst[k] !== undefined ? inst[k] : '');
+        const ro = k => (limited && !['address', 'contact_person', 'contact_phone', 'members_count', 'capital_investment'].includes(k)) ? 'disabled' : '';
+        mount.innerHTML = `
+            <div class="modal fade show d-block" style="background:rgba(0,0,0,0.55);" tabindex="-1">
+                <div class="modal-dialog modal-dialog-centered modal-lg">
+                    <div class="modal-content border-0 shadow-lg">
+                        <div class="modal-header ${isEdit ? 'bg-primary' : 'bg-success'} text-white py-2 px-3">
+                            <h5 class="modal-title font-devanagari text-white m-0 fs-6"><i class="fa-solid fa-building me-2"></i> ${isEdit ? 'संस्था विवरण सम्पादन' : `नयाँ ${esc(categoryName)} संस्था दर्ता`}</h5>
+                            <button type="button" class="btn-close btn-close-white" data-close-inst="1"></button>
+                        </div>
+                        <form id="inst-edit-form">
+                            <div class="modal-body p-4 bg-light"><div class="row g-3">
+                                <div class="col-md-4"><label class="form-label small fw-bold">दर्ता नं:</label><input name="reg_number" class="form-control form-control-sm" value="${v('reg_number')}" maxlength="50" ${ro('reg_number')}></div>
+                                <div class="col-md-8"><label class="form-label small fw-bold">संस्थाको नाम: <span class="text-danger">*</span></label><input name="name_ne" id="inst_name_ne" class="form-control form-control-sm font-devanagari" value="${v('name_ne')}" required maxlength="300" ${ro('name_ne')}></div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">वडा:</label>
+                                    <select name="ward_id" class="form-select form-select-sm" ${ro('ward_id')}>
+                                        ${user.role === 'Ward User' ? '' : '<option value="">-- नतोकिएको --</option>'}
+                                        ${wards.map(w => `<option value="${Number(w.id)}" ${inst && Number(inst.ward_id) === Number(w.id) ? 'selected' : ''}>वडा नं. ${esc(w.ward_number)}</option>`).join('')}
+                                    </select></div>
+                                <div class="col-md-8"><label class="form-label small fw-bold">ठेगाना:</label><input name="address" id="inst_address" class="form-control form-control-sm font-devanagari" value="${v('address')}" maxlength="300"></div>
+                                <div class="col-md-6"><label class="form-label small fw-bold">सम्पर्क व्यक्ति:</label><input name="contact_person" id="inst_contact_person" class="form-control form-control-sm font-devanagari" value="${v('contact_person')}" maxlength="200"></div>
+                                <div class="col-md-6"><label class="form-label small fw-bold">सम्पर्क फोन:</label><input name="contact_phone" class="form-control form-control-sm font-monospace" value="${v('contact_phone')}" maxlength="50"></div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">दर्ता मिति (YYYY-MM-DD):</label><input name="registration_date" class="form-control form-control-sm font-monospace" value="${v('registration_date')}" maxlength="10" ${ro('registration_date')}></div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">सदस्य संख्या:</label><input type="number" min="0" name="members_count" class="form-control form-control-sm" value="${v('members_count')}"></div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">पुँजी लगानी (रू):</label><input type="number" min="0" step="0.01" name="capital_investment" class="form-control form-control-sm" value="${v('capital_investment')}"></div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">स्थिति:</label>
+                                    <select name="status" class="form-select form-select-sm" ${ro('status')}>
+                                        <option value="active" ${!inst || inst.status !== 'inactive' ? 'selected' : ''}>सक्रिय</option>
+                                        <option value="inactive" ${inst && inst.status === 'inactive' ? 'selected' : ''}>निष्क्रिय</option>
+                                    </select></div>
+                            </div></div>
+                            <div class="modal-footer bg-white py-2 px-3">
+                                <button type="button" class="btn btn-sm btn-secondary" data-close-inst="1">रद्द गर्नुहोस्</button>
+                                <button type="submit" class="btn btn-sm btn-primary fw-bold px-3" id="btn-inst-save"><i class="fa-solid fa-floppy-disk me-1"></i> सुरक्षित गर्नुहोस्</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </div>`;
+        mount.querySelectorAll('[data-close-inst]').forEach(b => b.addEventListener('click', () => { mount.innerHTML = ''; }));
+        if (window.NepaliUnicode) ['inst_name_ne', 'inst_address', 'inst_contact_person'].forEach(id => {
+            const el = document.getElementById(id); if (el && !el.disabled) NepaliUnicode.attach(el, { showToggle: false, enabled: true });
+        });
+        document.getElementById('inst-edit-form').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = document.getElementById('btn-inst-save');
+            if (btn.disabled) return;
+            const data = {};
+            Array.from(this.elements).forEach(el => {
+                if (!el.name || el.disabled) return;
+                const val = String(el.value || '').trim();
+                if (['ward_id', 'members_count'].includes(el.name)) data[el.name] = val === '' ? null : Number(val);
+                else if (el.name === 'capital_investment') data[el.name] = val === '' ? null : Number(val);
+                else data[el.name] = val;
+            });
+            if (isEdit) data.id = inst.id;
+            setBusy(btn, true);
+            try {
+                await ePalikaDB.saveInstitution(categoryKey, data);
+                mount.innerHTML = '';
+                showToast(isEdit ? 'संस्था विवरण अद्यावधिक भयो।' : 'नयाँ संस्था दर्ता भयो।', 'success');
+                renderInstitutionTab(categoryKey, categoryName);
+            } catch (err) {
+                showToast(firstFieldError(err), 'error');
+                setBusy(btn, false);
+            }
+        });
+    }
+
+    function csvCell(v) {
+        let s = v === null || v === undefined ? '' : String(v);
+        if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;                // spreadsheet formula-injection guard
+        return `"${s.replace(/"/g, '""')}"`;
+    }
+
+    function exportInstitutionsToCSV(categoryKey, categoryName, list) {
+        const header = ['क्र.सं.', 'दर्ता नं', 'संस्थाको नाम', 'वडा नं', 'ठेगाना', 'सम्पर्क व्यक्ति', 'सम्पर्क फोन', 'दर्ता मिति', 'सदस्य संख्या', 'पुँजी लगानी (रू)', 'स्थिति'];
+        const rows = list.map((i, idx) => [idx + 1, i.reg_number, i.name_ne, i.ward_number, i.address, i.contact_person, i.contact_phone, i.registration_date, i.members_count, i.capital_investment, i.status === 'inactive' ? 'निष्क्रिय' : 'सक्रिय']);
+        const csv = '﻿' + [header, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = `banganga_${categoryKey}_${new Date().toISOString().slice(0, 10)}.csv`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+        showToast(`${categoryName} संस्थाहरूको CSV फाइल डाउनलोड भयो।`, 'success');
+    }
+
+    // Quick Master Dropdown Modal (Add & Delete Options - Point 1 & 2) – server-backed
     window.openQuickMasterModal = function(type, label) {
         const mount = document.getElementById('master-quick-modal-mount');
         if (!mount) return;
@@ -2699,6 +3401,8 @@ document.addEventListener('DOMContentLoaded', function() {
         function renderMasterModalContent() {
             const masters = ePalikaDB.getMasters();
             const list = masters[type] || [];
+            const canWrite = can('masters.write');
+            const canDelete = can('masters.delete');
 
             mount.innerHTML = `
                 <div class="modal fade show d-block" style="background:rgba(0,0,0,0.6);" tabindex="-1">
@@ -2706,19 +3410,19 @@ document.addEventListener('DOMContentLoaded', function() {
                         <div class="modal-content border-0 shadow-lg">
                             <div class="modal-header bg-navy text-white py-2" style="background: #0f3460;">
                                 <h6 class="modal-title font-devanagari text-white mb-0">
-                                    <i class="fa-solid fa-list-check me-2"></i> ${label} सूची व्यवस्थापन (थप तथा हटाउने)
+                                    <i class="fa-solid fa-list-check me-2"></i> ${esc(label)} सूची व्यवस्थापन (थप तथा हटाउने)
                                 </h6>
                                 <button type="button" class="btn-close btn-close-white" onclick="document.getElementById('master-quick-modal-mount').innerHTML='';"></button>
                             </div>
                             <div class="modal-body p-3 bg-light">
                                 <!-- Add New Form -->
-                                <form id="quick-master-add-form" class="mb-3 p-2 bg-white border rounded">
+                                <form id="quick-master-add-form" class="mb-3 p-2 bg-white border rounded ${canWrite ? '' : 'd-none'}">
                                     <label class="form-label fw-bold small text-dark mb-1 font-devanagari">
-                                        नयाँ ${label} थप्नुहोस्:
+                                        नयाँ ${esc(label)} थप्नुहोस्:
                                     </label>
                                     <div class="input-group input-group-sm">
-                                        <input type="text" id="quick-master-new-input" class="form-control" placeholder="नयाँ नाम/मान प्रविष्ट गर्नुहोस्..." required autocomplete="off">
-                                        <button type="submit" class="btn btn-primary fw-bold px-3">
+                                        <input type="text" id="quick-master-new-input" class="form-control" placeholder="नयाँ नाम/मान प्रविष्ट गर्नुहोस्..." required autocomplete="off" maxlength="200">
+                                        <button type="submit" class="btn btn-primary fw-bold px-3" id="quick-master-add-btn">
                                             <i class="fa-solid fa-plus me-1"></i> थप्नुहोस्
                                         </button>
                                     </div>
@@ -2745,11 +3449,11 @@ document.addEventListener('DOMContentLoaded', function() {
                                                 ` : list.map((item, idx) => `
                                                     <tr>
                                                         <td class="text-muted small">${idx + 1}</td>
-                                                        <td class="fw-bold text-dark font-devanagari">${item.name_ne}</td>
+                                                        <td class="fw-bold text-dark font-devanagari">${esc(item.name_ne)}</td>
                                                         <td class="text-end">
-                                                            <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2 btn-delete-quick-master" data-id="${item.id}" data-name="${item.name_ne}" title="हटाउनुहोस्">
+                                                            ${canDelete ? `<button type="button" class="btn btn-outline-danger btn-sm py-0 px-2 btn-delete-quick-master" data-id="${esc(item.id)}" data-name="${esc(item.name_ne)}" title="हटाउनुहोस्">
                                                                 <i class="fa-solid fa-trash-can"></i>
-                                                            </button>
+                                                            </button>` : ''}
                                                         </td>
                                                     </tr>
                                                 `).join('')}
@@ -2773,32 +3477,47 @@ document.addEventListener('DOMContentLoaded', function() {
             if (quickInput && type !== 'positionCodes' && window.NepaliUnicode) {
                 NepaliUnicode.attach(quickInput, { showToggle: false, enabled: true });
             }
-            if (quickInput) quickInput.focus();
+            if (quickInput && canWrite) quickInput.focus();
+
+            const refreshParentTab = () => {
+                if (activeTab === 'employees') renderEmployeesTab();
+                else if (activeTab === 'settings') renderSettingsTab();
+            };
 
             // Submit Handler for Adding
-            document.getElementById('quick-master-add-form').addEventListener('submit', function(e) {
+            document.getElementById('quick-master-add-form').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const btn = document.getElementById('quick-master-add-btn');
+                if (btn.disabled) return;
                 const name = document.getElementById('quick-master-new-input').value.trim();
-                if (name) {
-                    ePalikaDB.addMasterItem(type, name);
+                if (!name) return;
+                setBusy(btn, true);
+                try {
+                    await ePalikaDB.addMasterItem(type, name);
                     showToast(`नयाँ ${label} '${name}' थप गरियो।`, 'success');
                     renderMasterModalContent();
-                    if (activeTab === 'employees') renderEmployeesTab();
-                    else if (activeTab === 'settings') renderSettingsTab();
+                    refreshParentTab();
+                } catch (err) {
+                    showToast(firstFieldError(err), 'error');
+                    setBusy(btn, false);
                 }
             });
 
             // Delete Handler
-            document.querySelectorAll('.btn-delete-quick-master').forEach(btn => {
-                btn.addEventListener('click', function() {
+            mount.querySelectorAll('.btn-delete-quick-master').forEach(btn => {
+                btn.addEventListener('click', async function() {
                     const id = Number(this.getAttribute('data-id'));
                     const name = this.getAttribute('data-name');
-                    if (confirm(`के तपाईं निश्चित हुनुहुन्छ? '${name}' लाई ${label} सूचीबाट हटाउन चाहनुहुन्छ?`)) {
-                        ePalikaDB.deleteMasterItem(type, id);
+                    if (!confirm(`के तपाईं निश्चित हुनुहुन्छ? '${name}' लाई ${label} सूचीबाट हटाउन चाहनुहुन्छ?`)) return;
+                    setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
+                    try {
+                        await ePalikaDB.deleteMasterItem(type, id);
                         showToast(`'${name}' हटाइयो।`, 'info');
                         renderMasterModalContent();
-                        if (activeTab === 'employees') renderEmployeesTab();
-                        else if (activeTab === 'settings') renderSettingsTab();
+                        refreshParentTab();
+                    } catch (err) {
+                        showToast(err.message, 'error');
+                        setBusy(this, false);
                     }
                 });
             });
@@ -2827,7 +3546,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-navy"><i class="fa-solid fa-building text-primary me-1"></i>कार्यालय (Office):</label>
                                     <select class="form-select form-select-sm font-devanagari" id="mf-office">
                                         <option value="">-- सबै कार्यालय (All Offices) --</option>
-                                        ${masters.offices.map(o => `<option value="${o.id}" ${filterState.office_id && filterState.office_id.includes(o.id) ? 'selected':''}>${o.name_ne}</option>`).join('')}
+                                        ${(masters.offices || []).map(o => `<option value="${esc(o.id)}" ${filterState.office_id && filterState.office_id.includes(o.id) ? 'selected':''}>${esc(o.name_ne)}</option>`).join('')}
                                     </select>
                                 </div>
 
@@ -2836,7 +3555,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-navy"><i class="fa-solid fa-sitemap text-primary me-1"></i>शाखा (Departments):</label>
                                     <select class="form-select form-select-sm font-devanagari" id="mf-dept">
                                         <option value="">-- सबै शाखा (All Departments) --</option>
-                                        ${masters.departments.map(d => `<option value="${d.id}" ${filterState.department_id && filterState.department_id.includes(d.id) ? 'selected':''}>${d.name_ne}</option>`).join('')}
+                                        ${(masters.departments || []).map(d => `<option value="${esc(d.id)}" ${filterState.department_id && filterState.department_id.includes(d.id) ? 'selected':''}>${esc(d.name_ne)}</option>`).join('')}
                                     </select>
                                 </div>
 
@@ -2845,7 +3564,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-navy"><i class="fa-solid fa-user-tag text-primary me-1"></i>पद (Designations):</label>
                                     <select class="form-select form-select-sm font-devanagari" id="mf-des">
                                         <option value="">-- सबै पद (All Designations) --</option>
-                                        ${masters.designations.map(d => `<option value="${d.id}" ${filterState.designation_id && filterState.designation_id.includes(d.id) ? 'selected':''}>${d.name_ne}</option>`).join('')}
+                                        ${(masters.designations || []).map(d => `<option value="${esc(d.id)}" ${filterState.designation_id && filterState.designation_id.includes(d.id) ? 'selected':''}>${esc(d.name_ne)}</option>`).join('')}
                                     </select>
                                 </div>
 
@@ -2854,7 +3573,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-navy"><i class="fa-solid fa-layer-group text-primary me-1"></i>तह (Level):</label>
                                     <select class="form-select form-select-sm font-devanagari" id="mf-lev">
                                         <option value="">-- सबै तह (All Levels) --</option>
-                                        ${masters.levels.map(l => `<option value="${l.id}" ${filterState.level_id && filterState.level_id.includes(l.id) ? 'selected':''}>${l.name_ne}</option>`).join('')}
+                                        ${(masters.levels || []).map(l => `<option value="${esc(l.id)}" ${filterState.level_id && filterState.level_id.includes(l.id) ? 'selected':''}>${esc(l.name_ne)}</option>`).join('')}
                                     </select>
                                 </div>
 
@@ -2863,7 +3582,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-navy"><i class="fa-solid fa-id-badge text-primary me-1"></i>रोजगार प्रकार (Type):</label>
                                     <select class="form-select form-select-sm font-devanagari" id="mf-typ">
                                         <option value="">-- सबै प्रकार (All Types) --</option>
-                                        ${masters.employmentTypes.map(t => `<option value="${t.id}" ${filterState.employment_type_id && filterState.employment_type_id.includes(t.id) ? 'selected':''}>${t.name_ne}</option>`).join('')}
+                                        ${(masters.employmentTypes || []).map(t => `<option value="${esc(t.id)}" ${filterState.employment_type_id && filterState.employment_type_id.includes(t.id) ? 'selected':''}>${esc(t.name_ne)}</option>`).join('')}
                                     </select>
                                 </div>
 
@@ -2893,13 +3612,22 @@ document.addEventListener('DOMContentLoaded', function() {
                             </div>
                         </div>
                         <div class="modal-footer">
-                            <button type="button" class="btn btn-secondary btn-sm font-devanagari" onclick="filterState={}; document.getElementById('multifilter-modal-mount').innerHTML=''; renderEmployeesTab(); showToast('सबै फिल्टरहरू हटाइयो।', 'info');">सबै हटाउनुहोस्</button>
+                            <button type="button" class="btn btn-secondary btn-sm font-devanagari" id="btn-clear-mf">सबै हटाउनुहोस्</button>
                             <button type="button" class="btn btn-primary btn-sm font-devanagari fw-bold" id="btn-apply-mf"><i class="fa-solid fa-check me-1"></i>फिल्टर लागु गर्नुहोस्</button>
                         </div>
                     </div>
                 </div>
             </div>
         `;
+
+        // (fixed: the old inline onclick referenced variables that only exist inside this closure)
+        document.getElementById('btn-clear-mf').addEventListener('click', () => {
+            filterState = {};
+            employeePage = 1;
+            mount.innerHTML = '';
+            renderEmployeesTab();
+            showToast('सबै फिल्टरहरू हटाइयो।', 'info');
+        });
 
         document.getElementById('btn-apply-mf').addEventListener('click', () => {
             const office = document.getElementById('mf-office').value;
@@ -2918,6 +3646,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (typ) filterState.employment_type_id = [Number(typ)];
             if (age) filterState.age_range = age;
             if (gender) filterState.gender = gender;
+            employeePage = 1;
 
             mount.innerHTML = '';
             renderEmployeesTab();
@@ -2925,18 +3654,109 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
-    function exportEmployeesToCSV() {
-        const list = ePalikaDB.getEmployees(filterState);
-        let csv = "\uFEFFक्र.सं.,कर्मचारी कोड,नाम,उमेर,लिङ्ग,पदको कोड,पद,तह,सेवा,समूह,शैक्षिक योग्यता,शाखा,कार्यालय,स्थायी/करार,सेवाको किसिम,दरबन्दी,बहाल विदा वा अन्य,ई-मेल,मोबाईल नं,यस कार्यालयमा आएको कार्यालय,परिवारको सम्पर्क नं,सुरु नियुक्ती,हालको पदमा नियुक्ति,हालको पदमा हाजिर,यस कार्यालयमा हाजिर,रमानाभई आएको मिति,कर्मचारी संकेत नं,संचयकोष नं,सा.जि.विमा नं,लगानीकोष नं,जन्म मिति,स्थिति\n";
-        list.forEach((e, idx) => {
-            csv += `${idx + 1},"${e.employee_code || ''}","${e.full_name_ne || ''}","${e.age || ''}","${e.gender || ''}","${e.position_code || 'POS-001'}","${e.designation_name || ''}","${e.level_name || ''}","${e.service_name || ''}","${e.group_name || ''}","${e.qualification_name || ''}","${e.department_name || ''}","${e.office_name || ''}","${e.employment_type_name || ''}","${e.service_type_name || ''}","${e.staff_quota || 'हो'}","${e.duty_status || 'कार्यरत'}","${e.email || ''}","${e.mobile_number || ''}","${e.transferred_from_office || ''}","${e.family_contact_number || ''}","${e.initial_appointment_date || ''}","${e.current_position_appointment_date || ''}","${e.current_position_joining_date || ''}","${e.current_office_joining_date || ''}","${e.transfer_release_date || ''}","${e.personnel_sheet_roll_no || ''}","${e.provident_fund_no || ''}","${e.cit_insurance_no || ''}","${e.investment_fund_no || ''}","${e.dob || ''}","${e.age >= 57 ? '५७+ अवकाश निकट' : 'कार्यरत'}"\n`;
+    async function exportEmployeesToCSV() {
+        if (!can('employees.export')) { showToast('Export गर्ने अनुमति छैन।', 'error'); return; }
+        const btn = document.getElementById('btn-ref-excel');
+        setBusy(btn, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
+        try {
+            // Generated, escaped and audited by the server; respects the active filters.
+            const { blob, filename } = await ePalikaDB.exportEmployeesCsv(filterState);
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = filename;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+            showToast('सबै ३२ वटै विवरणहरू सहितको Excel/CSV फाइल डाउनलोड भयो।', 'success');
+        } catch (err) {
+            showToast(err.message, 'error');
+        } finally {
+            setBusy(btn, false);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Import header mapping (moved from the old epalika-db.js importEmployees so the
+    // exact same spreadsheet headers keep working). Values are taken as-is; NOTHING is
+    // defaulted (no default gender, age, office, serial number or status).
+    // -------------------------------------------------------------------------
+    const IMPORT_HEADER_MAP = {
+        full_name_ne: ['नाम', 'कर्मचारीको नाम', 'कर्मचारी नाम', 'पूरा नाम', 'name', 'full name', 'full_name', 'full_name_ne', 'employee name'],
+        employee_code: ['कर्मचारी कोड', 'कर्मचारीको कोड', 'कोड', 'code', 'employee code', 'employee_code', 'emp_code', 'emp code'],
+        mobile_number: ['मोबाईल नं', 'मोबाईल नं.', 'मोबाईल', 'मोबाइल', 'सम्पर्क नं', 'mobile', 'phone', 'mobile number', 'mobile_number'],
+        family_contact_number: ['परिवारको सम्पर्क नं', 'परिवार सम्पर्क', 'घरको सम्पर्क', 'family contact', 'family contact number', 'family_contact_number'],
+        dob: ['जन्म मिति', 'जन्ममिति', 'dob', 'date of birth'],
+        age: ['उमेर', 'उमेर (वर्ष)', 'age'],
+        position_code: ['पदको कोड', 'पद कोड', 'position code', 'pos code', 'pos_code', 'position_code'],
+        designation_name: ['पद', 'पदको नाम', 'designation', 'post', 'designation_name'],
+        level_name: ['तह', 'श्रेणी', 'तह/श्रेणी', 'level', 'rank', 'level_name'],
+        department_name: ['शाखा', 'शाखा/वडा', 'विभाग', 'department', 'branch', 'section', 'department_name'],
+        office_name: ['कार्यालय', 'कार्यालयको नाम', 'office', 'office_name'],
+        employment_type_name: ['स्थायी/करार', 'रोजगार प्रकार', 'स्थायी करार', 'employment type', 'employment_type', 'type'],
+        service_type_name: ['सेवाको किसिम', 'सेवा प्रकार', 'service type', 'service_type', 'service_type_name'],
+        service_name: ['सेवा', 'सेवाको नाम', 'service', 'service_name'],
+        group_name: ['समूह', 'समुह', 'group', 'group_name'],
+        qualification_name: ['शैक्षिक योग्यता', 'योग्यता', 'qualification', 'education', 'qualification_name'],
+        staff_quota: ['दरबन्दी', 'दरबन्दी स्वीकृत', 'quota', 'staff quota', 'staff_quota'],
+        duty_status: ['बहाल विदा वा अन्य', 'बहाल स्थिति', 'हाजिरी स्थिति', 'duty status', 'duty_status'],
+        gender: ['लिङ्ग', 'लिंग', 'gender', 'sex'],
+        serial_number: ['क्र.सं.', 'क्र.सं', 'क्र सं', 'सि.नं.', 'सि.नं', 'sn', 's.n.', 's.n', 'serial number', 'serial_number'],
+        email: ['ई-मेल', 'इमेल', 'इ-मेल', 'email', 'e-mail', 'mail'],
+        transferred_from_office: ['यस कार्यालयमा आएको कार्यालय', 'आएको कार्यालय', 'transferred from', 'transferred_from_office'],
+        current_position_appointment_date: ['हालको पदमा नियुक्ति', 'हालको पदमा नियुक्ती', 'हालको पदमा नियुक्ती मिति', 'current position appointment date', 'current_position_appointment_date'],
+        current_position_joining_date: ['हालको पदमा हाजिर', 'हालको पदमा हाजिर मिति', 'current position joining date', 'current_position_joining_date'],
+        current_office_joining_date: ['यस कार्यालयमा हाजिर', 'यस कार्यालयमा हाजिर मिति', 'कार्यालयमा हाजिर', 'current office joining date', 'current_office_joining_date'],
+        transfer_release_date: ['रमानाभई आएको मिति', 'रमाना मिति', 'transfer release date', 'transfer_release_date'],
+        initial_appointment_date: ['सुरु नियुक्ती', 'सुरु नियुक्ती मिति', 'शुरु नियुक्ती', 'शुरु नियुक्ती मिति', 'initial appointment date', 'initial_appointment_date'],
+        personnel_sheet_roll_no: ['कर्मचारी संकेत नं', 'कर्मचारी संकेत नं.', 'संकेत नं', 'sheet roll no', 'sheet roll', 'personnel_sheet_roll_no'],
+        provident_fund_no: ['संचयकोष नं', 'संचय कोष नं', 'कर्मचारी संचयकोष', 'pf no', 'provident fund', 'provident_fund_no'],
+        cit_insurance_no: ['सा.जि.विमा नं', 'ना.जि.वि.ना नं', 'बीमा नं', 'cit no', 'cit insurance', 'cit_insurance_no'],
+        investment_fund_no: ['लगानीकोष नं', 'नागरिक लगानी कोष', 'लगानी कोष नं', 'inv no', 'investment fund', 'investment_fund_no'],
+        permanent_address: ['स्थायी ठेगाना', 'permanent address', 'permanent_address'],
+        current_address: ['हालको ठेगाना', 'current address', 'current_address']
+    };
+    // Export-only/derived columns that must not be stored as "extra" data on re-import.
+    const IMPORT_IGNORED_HEADERS = ['स्थिति', 'status'];
+    const DATE_FIELDS_FOR_IMPORT = ['dob', 'current_position_appointment_date', 'current_position_joining_date', 'current_office_joining_date', 'transfer_release_date', 'initial_appointment_date'];
+
+    function mapImportRow(row) {
+        const lowerKeyMap = {};
+        Object.keys(row).forEach(k => { lowerKeyMap[String(k).trim().toLowerCase()] = k; });
+        const used = new Set();
+        const rec = {};
+        Object.entries(IMPORT_HEADER_MAP).forEach(([field, aliases]) => {
+            for (const a of aliases) {
+                const realKey = lowerKeyMap[a.toLowerCase()];
+                if (realKey === undefined) continue;
+                const val = row[realKey];
+                if (val === undefined || val === null || String(val).trim() === '') continue;
+                rec[field] = String(val).trim();
+                used.add(realKey);
+                break;
+            }
+            aliases.forEach(a => { const rk = lowerKeyMap[a.toLowerCase()]; if (rk !== undefined) used.add(rk); });
         });
-        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(blob);
-        link.download = `banganga_employees_full_records_${new Date().toISOString().slice(0,10)}.csv`;
-        link.click();
-        showToast('सबै ३२ वटै विवरणहरू सहितको Excel/CSV फाइल डाउनलोड भयो।', 'success');
+        // Representation-only normalisation (same as before): Devanagari digits → ASCII for phones/dates/age.
+        ['mobile_number', 'family_contact_number'].forEach(f => { if (rec[f]) rec[f] = ePalikaDB.toEnglishDigits(rec[f]).replace(/[^0-9]/g, ''); });
+        DATE_FIELDS_FOR_IMPORT.forEach(f => { if (rec[f]) rec[f] = ePalikaDB.toEnglishDigits(rec[f]); });
+        if (rec.age !== undefined) {
+            const n = parseInt(ePalikaDB.toEnglishDigits(rec.age), 10);
+            if (Number.isInteger(n) && n > 0) rec.age = n; else delete rec.age;
+        }
+        if (rec.employee_code) rec.employee_code = rec.employee_code.toUpperCase();
+        if (rec.position_code) rec.position_code = rec.position_code.toUpperCase();
+        if (rec.staff_quota === 'स्वीकृत') rec.staff_quota = 'हो';
+        if (rec.staff_quota === 'अस्वीकृत') rec.staff_quota = 'होइन';
+        // Unknown columns are preserved, not discarded.
+        const extra = {};
+        Object.keys(row).forEach(k => {
+            if (used.has(k) || IMPORT_IGNORED_HEADERS.includes(String(k).trim())) return;
+            const val = row[k];
+            if (val === undefined || val === null || String(val).trim() === '') return;
+            if (/^__EMPTY/.test(k)) return;               // SheetJS placeholder headers
+            extra[String(k).trim().slice(0, 100)] = String(val).trim().slice(0, 1000);
+        });
+        if (Object.keys(extra).length) rec.extra = extra;
+        return rec;
     }
 
     // =========================================================================
@@ -2993,7 +3813,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                         <div class="form-check form-check-inline mb-0">
                                             <input class="form-check-input" type="radio" name="import-policy" id="policy-overwrite" value="overwrite" checked>
                                             <label class="form-check-label font-devanagari small text-dark" for="policy-overwrite">
-                                                अद्यावधिक (Auto-Update) गर्ने <span class="badge bg-success-subtle text-success ms-1">सिफारिस</span>
+                                                अद्यावधिक (Auto-Update) गर्ने – खाली कोठाले पुरानो मान मेटाउँदैन <span class="badge bg-success-subtle text-success ms-1">सिफारिस</span>
                                             </label>
                                         </div>
                                         <div class="form-check form-check-inline mb-0">
@@ -3004,6 +3824,11 @@ document.addEventListener('DOMContentLoaded', function() {
                                         </div>
                                     </div>
                                 </div>
+                            </div>
+
+                            <div class="form-check mb-3 small font-devanagari ${can('masters.write') ? '' : 'd-none'}">
+                                <input class="form-check-input" type="checkbox" id="import-create-masters" checked>
+                                <label class="form-check-label" for="import-create-masters">फाइलमा भएका तर सूचीमा नभएका पद/तह/शाखा आदि मास्टर सूचीमा स्वतः थप्ने</label>
                             </div>
 
                             <!-- Step 3: Preview Container -->
@@ -3100,6 +3925,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 return;
             }
 
+            if (file.size > 10 * 1024 * 1024) {
+                showToast('फाइल १० MB भन्दा ठूलो छ।', 'error');
+                return;
+            }
             parseFileToRecords(file).then(records => {
                 if (!records || records.length === 0) {
                     showToast('फाइलमा कुनै पनि कर्मचारीको रेकर्ड भेटिएन।', 'warning');
@@ -3108,11 +3937,29 @@ document.addEventListener('DOMContentLoaded', function() {
                 parsedRecords = records;
                 renderImportPreview(fileName, records);
             }).catch(err => {
-                showToast(`फाइल पढ्न सकिएन: ${err.message}`, 'error');
+                showToast(`फाइल पढ्न सकिएन: ${err && err.message ? err.message : err}`, 'error');
             });
         }
 
-        function renderImportPreview(fileName, records) {
+        let mappedRecords = [];
+        let lastPolicyPreviewed = null;
+
+        const policyValue = () => (document.querySelector('input[name="import-policy"]:checked')?.value === 'skip' ? 'skip' : 'update');
+        const createMastersValue = () => { const c = document.getElementById('import-create-masters'); return !!(c && c.checked); };
+
+        async function dryRunAll(records) {
+            const CHUNK = 500;
+            const summary = { total: 0, new: 0, update: 0, skip: 0, error: 0 };
+            const rows = [];
+            for (let i = 0; i < records.length; i += CHUNK) {
+                const r = await ePalikaDB.importEmployees(records.slice(i, i + CHUNK), { dryRun: true, policy: policyValue(), createMissingMasters: createMastersValue(), rowOffset: i });
+                Object.keys(summary).forEach(k => { summary[k] += (r.summary && r.summary[k]) || 0; });
+                rows.push(...(r.rows || []));
+            }
+            return { summary, rows };
+        }
+
+        async function renderImportPreview(fileName, records) {
             const previewWrapper = document.getElementById('import-preview-wrapper');
             const previewFileName = document.getElementById('preview-file-name');
             const badgeTotal = document.getElementById('badge-total-rows');
@@ -3123,102 +3970,99 @@ document.addEventListener('DOMContentLoaded', function() {
 
             previewWrapper.classList.remove('d-none');
             previewFileName.textContent = fileName;
+            btnImport.disabled = true;
+            tbody.innerHTML = `<tr><td colspan="11" class="text-center text-muted py-3"><i class="fa-solid fa-spinner fa-spin me-1"></i> सर्भरमा जाँच (Dry Run) हुँदैछ...</td></tr>`;
 
-            const existingEmployees = ePalikaDB.getEmployees();
-            const existingCodes = new Set(existingEmployees.map(e => (e.employee_code || '').trim().toUpperCase()));
-
-            let newCount = 0;
-            let updateCount = 0;
-
-            const rowsHtml = records.slice(0, 15).map((row, idx) => {
-                const getVal = (...keys) => {
-                    for (const k of keys) {
-                        if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') return String(row[k]).trim();
-                    }
-                    return '';
-                };
-
-                const name = getVal('नाम', 'कर्मचारीको नाम', 'कर्मचारी नाम', 'पूरा नाम', 'name', 'full name', 'full_name');
-                const code = getVal('कर्मचारी कोड', 'कर्मचारीको कोड', 'कोड', 'code', 'employee code', 'employee_code').toUpperCase();
-                const des = getVal('पद', 'पदको नाम', 'designation', 'post');
-                const dept = getVal('शाखा', 'शाखा/वडा', 'department', 'branch');
-                const off = getVal('कार्यालय', 'कार्यालयको नाम', 'office');
-                const level = getVal('तह', 'श्रेणी', 'level');
-                const age = getVal('उमेर', 'age');
-                const gender = getVal('लिङ्ग', 'लिंग', 'gender');
-                const mobile = getVal('मोबाईल नं', 'मोबाईल नं.', 'मोबाईल', 'mobile', 'phone');
-
-                const isExisting = code && existingCodes.has(code);
-                if (isExisting) updateCount++;
-                else newCount++;
-
+            mappedRecords = records.map(mapImportRow);
+            let result;
+            try {
+                result = await dryRunAll(mappedRecords);
+            } catch (err) {
+                tbody.innerHTML = `<tr><td colspan="11" class="text-danger py-3">${esc(err.message)}</td></tr>`;
+                return;
+            }
+            lastPolicyPreviewed = policyValue() + '|' + createMastersValue();
+            const s = result.summary;
+            const statusBadge = r => {
+                if (r.action === 'new') return '<span class="badge bg-success-subtle text-success border border-success">नयाँ थपिने (New)</span>';
+                if (r.action === 'update') return '<span class="badge bg-warning-subtle text-dark border border-warning">अद्यावधिक हुने (Update)</span>';
+                if (r.action === 'skip') return '<span class="badge bg-secondary-subtle text-dark border">छोडिने (Skip)</span>';
+                return `<span class="badge bg-danger-subtle text-danger border border-danger" title="${esc((r.errors || []).join(' | '))}">त्रुटि: ${esc((r.errors || [])[0] || '')}</span>`;
+            };
+            const errorRows = result.rows.filter(r => r.action === 'error');
+            const showRows = result.rows.slice(0, 15).concat(errorRows.filter(r => r.row > 15).slice(0, 25));
+            tbody.innerHTML = showRows.map(r => {
+                const rec = mappedRecords[r.row - 1] || {};
                 return `
                     <tr>
-                        <td>${idx + 1}</td>
-                        <td><span class="badge bg-light text-dark border font-monospace">${code || '(स्वतः EMP-xxx)'}</span></td>
-                        <td class="fw-bold text-primary">${name || '<span class="text-danger">रिक्त नाम</span>'}</td>
-                        <td>${age || '-'}</td>
-                        <td>${gender || '-'}</td>
-                        <td>${des || '-'}</td>
-                        <td>${level || '-'}</td>
-                        <td>${dept || '-'}</td>
-                        <td>${off || '-'}</td>
-                        <td class="font-monospace">${mobile || '-'}</td>
-                        <td>
-                            ${isExisting 
-                                ? '<span class="badge bg-warning-subtle text-dark border border-warning">अद्यावधिक हुने (Update)</span>' 
-                                : '<span class="badge bg-success-subtle text-success border border-success">नयाँ थपिने (New)</span>'
-                            }
-                        </td>
-                    </tr>
-                `;
+                        <td>${esc(r.row)}</td>
+                        <td><span class="badge bg-light text-dark border font-monospace">${esc(r.code || '(स्वतः EMP-xxx)')}</span></td>
+                        <td class="fw-bold text-primary">${rec.full_name_ne ? esc(rec.full_name_ne) : '<span class="text-danger">रिक्त नाम</span>'}</td>
+                        <td>${esc(rec.age || '-')}</td>
+                        <td>${esc(rec.gender || '-')}</td>
+                        <td>${esc(rec.designation_name || '-')}</td>
+                        <td>${esc(rec.level_name || '-')}</td>
+                        <td>${esc(rec.department_name || '-')}</td>
+                        <td>${esc(rec.office_name || '-')}</td>
+                        <td class="font-monospace">${esc(rec.mobile_number || '-')}</td>
+                        <td>${statusBadge(r)}${(r.warnings || []).length ? `<div class="small text-muted">${esc(r.warnings.join(' | '))}</div>` : ''}</td>
+                    </tr>`;
             }).join('');
 
-            // If more than 15 records, calculate full stats
-            records.slice(15).forEach(row => {
-                const getVal = (...keys) => {
-                    for (const k of keys) {
-                        if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') return String(row[k]).trim();
-                    }
-                    return '';
-                };
-                const code = getVal('कर्मचारी कोड', 'कर्मचारीको कोड', 'कोड', 'code', 'employee code', 'employee_code').toUpperCase();
-                if (code && existingCodes.has(code)) updateCount++;
-                else newCount++;
-            });
-
-            badgeTotal.textContent = `कुल: ${records.length} जना`;
-            badgeNew.textContent = `नयाँ: ${newCount} जना`;
-            badgeUpdate.textContent = `अद्यावधिक: ${updateCount} जना`;
-
-            tbody.innerHTML = rowsHtml;
-            btnImport.disabled = false;
-            btnImport.innerHTML = `<i class="fa-solid fa-cloud-arrow-up me-1"></i> ${records.length} वटा रेकर्ड इम्पोर्ट गर्नुहोस्`;
+            badgeTotal.textContent = `कुल: ${esc(s.total)} जना`;
+            badgeNew.textContent = `नयाँ: ${esc(s.new)} जना`;
+            badgeUpdate.textContent = `अद्यावधिक: ${esc(s.update)} जना` + (s.skip ? ` | छोडिने: ${esc(s.skip)}` : '') + (s.error ? ` | त्रुटि: ${esc(s.error)}` : '');
+            const importable = s.new + s.update;
+            btnImport.disabled = importable === 0;
+            btnImport.innerHTML = `<i class="fa-solid fa-cloud-arrow-up me-1"></i> ${importable} वटा रेकर्ड इम्पोर्ट गर्नुहोस्` + (s.error ? ` (${esc(s.error)} त्रुटि छोडिनेछ)` : '');
         }
 
-        // Start Import Button Event
-        document.getElementById('btn-start-import-action').addEventListener('click', function() {
-            if (!parsedRecords || parsedRecords.length === 0) return;
-            const policy = document.querySelector('input[name="import-policy"]:checked')?.value || 'overwrite';
-            this.disabled = true;
-            this.innerHTML = '<i class="fa-solid fa-spinner fa-spin me-1"></i> इम्पोर्ट हुँदैछ...';
+        // Re-run the dry run when the policy changes, so the counts stay truthful.
+        document.querySelectorAll('input[name="import-policy"], #import-create-masters').forEach(el => el.addEventListener('change', () => {
+            if (parsedRecords.length) renderImportPreview(document.getElementById('preview-file-name').textContent, parsedRecords);
+        }));
 
-            setTimeout(() => {
-                const res = ePalikaDB.importEmployees(parsedRecords, { overwrite: policy === 'overwrite' });
-                if (res.success) {
-                    let msg = `सफलतापूर्वक इम्पोर्ट सम्पन्न! नयाँ थपिएका: ${res.importedCount} जना, अद्यावधिक: ${res.updatedCount} जना।`;
-                    if (res.skippedCount > 0) {
-                        msg += ` (नीति अनुसार दोहोरिएका ${res.skippedCount} जना छोडियो)।`;
-                    }
-                    showToast(msg, 'success');
-                    mount.innerHTML = '';
-                    renderEmployeesTab();
-                } else {
-                    showToast('इम्पोर्टमा त्रुटि भयो।', 'error');
-                    this.disabled = false;
-                    this.innerHTML = '<i class="fa-solid fa-cloud-arrow-up me-1"></i> पुनः प्रयास गर्नुहोस्';
+        // Start Import Button Event
+        document.getElementById('btn-start-import-action').addEventListener('click', async function() {
+            if (!mappedRecords.length || this.disabled) return;
+            if (lastPolicyPreviewed !== policyValue() + '|' + createMastersValue()) {
+                showToast('नीति परिवर्तन भएकोले पहिले पुनः जाँच गरिँदैछ...', 'info');
+                return renderImportPreview(document.getElementById('preview-file-name').textContent, parsedRecords);
+            }
+            const btn = this;
+            btn.disabled = true;
+            const CHUNK = 200;
+            const total = { new: 0, update: 0, skip: 0, error: 0 };
+            let committed = 0;
+            const errors = [];
+            try {
+                for (let i = 0; i < mappedRecords.length; i += CHUNK) {
+                    btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin me-1"></i> इम्पोर्ट हुँदैछ... (${Math.min(i + CHUNK, mappedRecords.length)}/${mappedRecords.length})`;
+                    const res = await ePalikaDB.importEmployees(mappedRecords.slice(i, i + CHUNK), { policy: policyValue(), createMissingMasters: createMastersValue(), rowOffset: i });
+                    Object.keys(total).forEach(k => { total[k] += (res.summary && res.summary[k]) || 0; });
+                    (res.rows || []).filter(r => r.action === 'error').forEach(r => errors.push(r));
+                    committed = Math.min(i + CHUNK, mappedRecords.length);
                 }
-            }, 250);
+                await ePalikaDB.refreshMasters().catch(() => {});
+                let msg = `सफलतापूर्वक इम्पोर्ट सम्पन्न! नयाँ थपिएका: ${total.new} जना, अद्यावधिक: ${total.update} जना।`;
+                if (total.skip > 0) msg += ` (नीति अनुसार दोहोरिएका ${total.skip} जना छोडियो)।`;
+                if (total.error > 0) msg += ` ${total.error} पङ्क्तिमा त्रुटि भएकाले सुरक्षित गरिएन।`;
+                showToast(msg, total.error ? 'warning' : 'success');
+                if (!errors.length) {
+                    mount.innerHTML = '';
+                } else {
+                    document.getElementById('preview-table-body').innerHTML = errors.slice(0, 100).map(r =>
+                        `<tr class="table-danger"><td>${esc(r.row)}</td><td>${esc(r.code || '')}</td><td colspan="9">${esc((r.errors || []).join(' | '))}</td></tr>`).join('');
+                    btn.innerHTML = 'सम्पन्न – माथि त्रुटि भएका पङ्क्ति हेर्नुहोस्';
+                }
+                renderEmployeesTab();
+            } catch (err) {
+                // Nothing is pretended: report exactly how far the server confirmed the import.
+                showToast(`इम्पोर्ट अधुरो रोकियो: ${err.message} – पहिलो ${committed} पङ्क्ति सर्भरमा पुष्टि भए; बाँकी ${mappedRecords.length - committed} सुरक्षित भएनन्। पुनः प्रयास गर्दा 'छोड्ने' नीति प्रयोग गर्नुहोस्।`, 'error');
+                btn.disabled = false;
+                btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-up me-1"></i> पुनः प्रयास गर्नुहोस्';
+                renderEmployeesTab();
+            }
         });
     }
 
@@ -3408,7 +4252,10 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function showToast(msg, type = 'info') {
+        // UAT-8: do not repeat a message that is still on the screen (e.g. session expiry is reported twice).
+        if (Array.from(toastMount.children).some(t => t.dataset.msg === String(msg ?? ''))) return;
         const div = document.createElement('div');
+        div.dataset.msg = String(msg ?? '');
         div.className = 'toast-notice';
         const label = document.createElement('strong');
         label.textContent = type === 'error' ? 'त्रुटि:' : 'सूचना:';

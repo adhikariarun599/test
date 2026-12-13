@@ -2,12 +2,13 @@
 <html lang="ne">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://epalika-api.info-arunadhikari2053.workers.dev; img-src 'self' data: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/ https://cdn.sheetjs.com/xlsx-0.20.3/; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/ https://fonts.googleapis.com; font-src 'self' data: https://cdnjs.cloudflare.com https://fonts.gstatic.com">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>आन्तरिक नियन्त्रण प्रणाली | बाणगंगा नगरपालिका, कपिलवस्तु</title>
     <!-- FontAwesome 6 & Bootstrap 5.3 -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="css/epalika-admin.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha512-SnH5WK+bZxgPHs44uWIX+LLJAJ9/2PkPKZ5QiAj6Ta86w+fsb2TkcmfRyVX3pBnMFcV7oQPJkl9QevSCWr3W6A==" crossorigin="anonymous">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+    <link rel="stylesheet" href="css/epalika-admin.css?v=277c1e08">
     <script src="js/nepal-palikas-data.js"></script>
     <script>
         window.addEventListener('error', function(e) {
@@ -52,6 +53,11 @@
                             <span class="text-warning fw-bold">प्रस्तावित: ४२५ पालिका</span>
                         </div>
                     </div>
+                </div>
+
+                <!-- UAT-5: public notices -->
+                <div class="text-center mb-3">
+                    <a href="notices.html" class="btn btn-light fw-bold font-devanagari"><i class="fa-solid fa-bullhorn me-1" aria-hidden="true"></i> सार्वजनिक सूचना तथा सम्पर्क</a>
                 </div>
 
                 <!-- Full-Width Nepal Map Card (Exact Match to User Screenshot) -->
@@ -750,12 +756,13 @@
     <!-- Authentication is exclusively handled by epalika-app-v3.js via the Cloudflare Worker. -->
 
     <!-- Core Scripts -->
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-    <script src="js/epalika-unicode.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+    <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" integrity="sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT" crossorigin="anonymous"></script>
+    <script src="js/epalika-unicode.js?v=4d800703"></script>
     <script src="js/epalika-nepali-date.js"></script>
-    <script src="js/epalika-db.js"></script>
-    <script src="js/epalika-app-v3.js"></script>
+    <script src="js/epalika-db.js?v=9d33fc73"></script>
+    <script src="js/epalika-admin.js?v=768911b5"></script>
+    <script src="js/epalika-app-v3.js?v=40848eef"></script>
     
         
 </body>

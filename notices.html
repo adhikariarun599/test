@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ne">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://epalika-api.info-arunadhikari2053.workers.dev; img-src 'self' data: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <!-- API address: empty = default (production) Worker. -->
+    <meta name="epalika-api-base" content="">
+    <title>सूचना तथा सम्पर्क | बाणगंगा नगरपालिका, कपिलवस्तु</title>
+    <meta name="description" content="बाणगंगा नगरपालिकाका सार्वजनिक सूचना र कार्यालयको सम्पर्क विवरण">
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: #f1f5f9; color: #1e293b; font: 1rem/1.65 'Mukta', 'Noto Sans Devanagari', 'Nirmala UI', 'Segoe UI', sans-serif; overflow-wrap: anywhere; }
+        a { color: #1d4ed8; }
+        :focus-visible { outline: 3px solid #f59e0b; outline-offset: 2px; }
+        .wrap { width: 100%; max-width: 1080px; margin: 0 auto; padding: 0 1rem; }
+        header { background: #fff; border-bottom: 3px solid #1e3a8a; padding: .85rem 0; }
+        header .wrap { display: flex; align-items: center; gap: .9rem; flex-wrap: wrap; }
+        header img { width: 60px; height: 60px; object-fit: contain; }
+        header .name { flex: 1 1 14rem; }
+        h1 { font-size: 1.35rem; line-height: 1.35; margin: 0; color: #b91c1c; }
+        h2 { font-size: 1.2rem; margin: 0 0 .75rem; color: #1e3a8a; }
+        h3 { font-size: 1.08rem; line-height: 1.5; margin: 0; }
+        .muted { color: #475569; font-size: .9rem; }
+        main.wrap { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 1.5rem; align-items: start; padding-top: 1.5rem; padding-bottom: 2rem; }
+        .panel, .notice { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 1rem 1.15rem; }
+        .notice { margin-bottom: .8rem; }
+        .notice h3 a { color: #0f172a; text-decoration: none; }
+        .notice h3 a:hover { text-decoration: underline; }
+        .notice img { max-width: 100%; height: auto; margin-top: .8rem; border-radius: 6px; }
+        .tag { display: inline-block; background: #e0e7ff; color: #1e3a8a; border-radius: 4px; padding: 0 .5rem; margin-right: .5rem; }
+        .body { white-space: pre-wrap; margin: .8rem 0 0; }
+        form { display: flex; gap: .5rem; margin-bottom: 1rem; }
+        input { flex: 1; min-width: 0; font: inherit; padding: .45rem .7rem; border: 1px solid #64748b; border-radius: 6px; }
+        button { font: inherit; padding: .45rem 1.1rem; border: 1px solid #1e3a8a; border-radius: 6px; background: #1e3a8a; color: #fff; cursor: pointer; }
+        button:disabled { opacity: .45; cursor: default; }
+        .pager { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-top: 1rem; }
+        .alert { background: #fef3c7; border: 1px solid #d97706; border-radius: 8px; padding: .8rem 1rem; }
+        dl { margin: 0; } dt { font-size: .88rem; color: #475569; } dd { margin: 0 0 .7rem; }
+        footer { background: #0f172a; color: #cbd5e1; text-align: center; padding: 1rem 0; font-size: .9rem; }
+        [hidden] { display: none !important; }
+        @media (max-width: 768px) { main.wrap { grid-template-columns: minmax(0, 1fr); } }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="wrap">
+            <img src="logo-small.jpg" alt="" width="60" height="60">
+            <div class="name">
+                <h1 id="site-title">बाणगंगा नगरपालिका, कपिलवस्तु</h1>
+                <div class="muted" id="site-tagline">लुम्बिनी प्रदेश, नेपाल</div>
+            </div>
+            <a href="index.html">गृहपृष्ठ</a>
+        </div>
+    </header>
+
+    <main class="wrap">
+        <section aria-labelledby="notices-title">
+            <h2 id="notices-title">सार्वजनिक सूचना</h2>
+            <form id="notice-search" role="search">
+                <input type="search" id="notice-q" maxlength="100" placeholder="सूचनाको शीर्षक खोज्नुहोस्" aria-label="सूचनाको शीर्षक खोज्नुहोस्">
+                <button type="submit">खोज्नुहोस्</button>
+            </form>
+            <p id="notice-back" hidden><a href="notices.html">← सबै सूचना</a></p>
+            <div id="notice-status" role="status" aria-live="polite"></div>
+            <div id="notice-list"></div>
+            <nav class="pager" id="notice-pager" aria-label="सूचनाका पृष्ठ" hidden>
+                <button type="button" id="notice-prev">अघिल्लो</button>
+                <span id="notice-page"></span>
+                <button type="button" id="notice-next">अर्को</button>
+            </nav>
+        </section>
+        <aside class="panel" id="contact" aria-labelledby="contact-title" hidden>
+            <h2 id="contact-title">सम्पर्क</h2>
+            <dl id="contact-list"></dl>
+        </aside>
+    </main>
+
+    <footer><div class="wrap" id="site-footer">बाणगंगा नगरपालिका, कपिलवस्तु</div></footer>
+    <noscript><p class="alert">सूचना हेर्न ब्राउजरमा JavaScript चालु गर्नुहोस्।</p></noscript>
+    <script src="js/epalika-notices.js?v=5523489b"></script>
+</body>
+</html>
