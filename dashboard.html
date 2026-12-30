@@ -11,7 +11,7 @@
     <!-- FontAwesome 6 & Bootstrap 5.3 -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha512-SnH5WK+bZxgPHs44uWIX+LLJAJ9/2PkPKZ5QiAj6Ta86w+fsb2TkcmfRyVX3pBnMFcV7oQPJkl9QevSCWr3W6A==" crossorigin="anonymous">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
-    <link rel="stylesheet" href="css/epalika-admin.css?v=277c1e08">
+    <link rel="stylesheet" href="css/epalika-admin.css?v=1d09911c">
     <style>
         body {
             background-color: #f1f5f9;
@@ -441,6 +441,8 @@
             }
 
             function fillPalikaNames() {
+                // C-29: this system holds the data of one municipality; a stored name of another one is dropped
+                if ((localStorage.getItem('selected_palika_name') || 'बाणगंगा').indexOf('बाणगंगा') === -1) ['selected_palika_name', 'selected_district_name', 'selected_province_name', 'selected_province_id'].forEach(function (k) { localStorage.removeItem(k); });
                 var palikaName = localStorage.getItem('selected_palika_name') || 'बाणगंगा नगरपालिका, कपिलवस्तु';
                 var districtName = localStorage.getItem('selected_district_name') || '';
                 if (palikaName.indexOf(',') !== -1) { var d = palikaName.split(',')[1].trim(); if (d) districtName = d; }

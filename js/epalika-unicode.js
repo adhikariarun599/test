@@ -335,6 +335,10 @@
      */
     function phoneticConvert(word) {
         if (!word) return '';
+        // Round 3: a capital without a sound of its own counts as the small letter ("Shree", "Bikram", "RAM"). Kept: A I U (long vowels), T D N (retroflex), M H (signs);
+        // the signs and N cannot begin a Nepali word, so there they are ordinary letters too.
+        if (word.length > 1 && !/[a-z]/.test(word)) word = word.toLowerCase();
+        word = word.replace(/[BCEFGJKLOPQRSVWXYZ]/g, c => c.toLowerCase()).replace(/^[MHN]/, c => c.toLowerCase());
 
         // Check if digits
         let res = '';
@@ -482,6 +486,8 @@
         input.__nepaliUnicodeAttached = true;
 
         let enabled = options.enabled !== undefined ? options.enabled : true;
+        // PROPOSAL: a stored value the user has not touched is never converted (Tab, Enter and leaving the field did that)
+        const pristine = () => input.dataset.loaded !== undefined && input.value === input.dataset.loaded;
 
         // Visual indicator / toggle button if requested
         if (options.showToggle !== false) {
@@ -549,12 +555,12 @@
                     e.preventDefault();
                 }
             } else if (e.key === 'Enter') {
-                if (convertWordAtCursor(this, '')) {
+                if (!pristine() && convertWordAtCursor(this, '')) {
                     e.preventDefault();
                 }
             } else if (e.key === 'Tab') {
                 // Convert word before cursor before tab moves focus to the next field
-                convertWordAtCursor(this, '');
+                if (!pristine()) convertWordAtCursor(this, '');
             } else if (e.key === ',' || e.key === '।') {
                 if (convertWordAtCursor(this, e.key + ' ')) {
                     e.preventDefault();
@@ -588,7 +594,7 @@
         input.addEventListener('blur', function () {
             if (!enabled) return;
             const val = this.value;
-            if (val && /[a-zA-Z]/.test(val)) {
+            if (val && !pristine() && /[a-zA-Z]/.test(val)) {
                 this.value = transliterateText(val);
                 this.dispatchEvent(new Event('input', { bubbles: true }));
             }

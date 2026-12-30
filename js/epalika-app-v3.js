@@ -12,6 +12,7 @@ document.addEventListener('DOMContentLoaded', function() {
     let currentUser = null;
     let filterState = {};
     let selectedEmployeeId = null;
+    let selectedEmployeeVersion = null;   // C-08: updated_at of the record shown in the form
     let performPortalLogin = null;
     let isApiAuthenticated = false;
     let pageToken = null;          // the login token this page was drawn with
@@ -47,6 +48,17 @@ document.addEventListener('DOMContentLoaded', function() {
         return !!(u && Array.isArray(u.permissions) && u.permissions.includes(permission));
     }
 
+    /** V-5: adds a name to a list. A name that is there but inactive is switched on again only after a separate yes. Returns the message, or '' when nothing was done. */
+    async function addMasterName(type, name, added) {
+        try { await ePalikaDB.addMasterItem(type, name); return added; }
+        catch (err) {
+            if (!(err.status === 409 && err.code === 'MASTER_INACTIVE' && err.data.existing_id && can('masters.write') && can('masters.delete'))) throw err;
+            if (!confirm(`${err.message}\n\n'${err.data.existing_name}' लाई पुनः सक्रिय गर्ने?`)) return '';
+            await ePalikaDB.reactivateMasterItem(type, err.data.existing_id);
+            return `'${err.data.existing_name}' पुनः सक्रिय गरियो।`;
+        }
+    }
+
     function setBusy(button, busy, busyHtml) {
         if (!button) return;
         if (busy) {
@@ -58,6 +70,65 @@ document.addEventListener('DOMContentLoaded', function() {
             if (button.dataset.idleHtml) { button.innerHTML = button.dataset.idleHtml; delete button.dataset.idleHtml; }
         }
     }
+
+    // PROPOSAL: only fields the user really changed are sent. The value shown when the form opens is remembered on the element.
+    function rememberLoaded(root) { if (root) root.querySelectorAll('input, select, textarea').forEach(el => { el.dataset.loaded = el.value; }); }
+    function untouched(el) { return !!el && el.dataset.loaded !== undefined && el.value === el.dataset.loaded; }
+    /** Keeps a stored word visible that is not in the fixed list (e.g. gender "M"); without it the form would show "--". */
+    function missingWord(value, list) { return value && !list.includes(value) ? `<option value="${esc(value)}" selected>${esc(value)} (सूचीमा छैन)</option>` : ''; }
+
+    // PROTOTYPE round 2: an old value the form cannot hold is shown as it is, with an explanation; it is never guessed or hidden.
+    const isBlank = x => x === null || x === undefined || String(x).trim() === '';
+    /** True when a number field can hold the stored value (digits only, within min/max, at most `decimals` decimals). */
+    function fitsNumberField(x, o) {
+        const t = String(x), n = Number(t);
+        return (o.decimals ? new RegExp('^\\d+(\\.\\d{1,' + o.decimals + '})?$') : /^\d+$/).test(t) && n >= (o.min || 0) && n <= (o.max === undefined ? Infinity : o.max);
+    }
+    /** Number input; an old value that is not a plain number gets a text input and a note (a number input would show an empty box). */
+    function numberInput(name, stored, o) {
+        const legacy = !isBlank(stored) && !fitsNumberField(stored, o), common = `name="${name}" class="form-control form-control-sm${legacy ? ' border-warning' : ''}" value="${isBlank(stored) ? '' : esc(stored)}" ${o.attrs || ''}`;
+        if (!legacy) return `<input type="number" ${common} min="${o.min || 0}" ${o.max === undefined ? '' : `max="${o.max}"`} ${o.decimals ? 'step="0.01"' : ''}>`;
+        return `<input type="text" inputmode="decimal" ${common}>${legacyNote(name, 'पुरानो मान सङ्ख्याको ढाँचामा छैन। नछोए जस्ताको तस्तै रहन्छ। सच्याउन अङ्क मात्र लेख्नुहोस्, अल्पविराम नराख्नुहोस्।')}`;
+    }
+    function legacyNote(name, text) { return `<div class="form-text text-danger small font-devanagari" data-legacy-note="${name}"><i class="fa-solid fa-triangle-exclamation me-1"></i>${esc(text)}</div>`; }
+    /** What the user typed as a number; anything else goes to the server as typed, which refuses it (Number() would make it NaN, sent as null = deleted). */
+    function typedNumber(t) { const n = Number(t); return t === '' ? null : Number.isFinite(n) ? n : t; }
+    function showNumber(x, plain) {
+        if (isBlank(x)) return '-';
+        return /^\d+(\.\d+)?$/.test(String(x)) ? esc(plain ? x : Number(x).toLocaleString('ne-NP')) : `${esc(x)} <span class="badge bg-warning-subtle text-dark">पुरानो ढाँचा</span>`;
+    }
+    const GENDERS = ['पुरुष', 'महिला', 'अन्य'], QUOTAS = ['हो', 'होइन'];
+    /**
+     * Round 3: saves the changed fields of one record together with the version (updated_at) the form was opened with.
+     * Someone saved in between (409 STALE_RECORD): if they changed OTHER fields, the save is repeated once on the new version, so both changes stay.
+     * If they changed the SAME field, nothing is written: the form stays open with the user's text and shows the other value; saving again is then a deliberate choice.
+     * `rec` is the record behind the form, `send(body)` saves, `reload()` returns the record as it is now (null = removed).
+     */
+    const isStale = err => err.status === 409 && err.code === 'STALE_RECORD';   // round 4.3: after a refused removal the page shows the record as it is now; nothing is repeated by itself
+    async function saveVersioned(form, rec, data, send, reload) {
+        const same = (a, b) => String(a ?? '') === String(b ?? '');
+        for (let attempt = 0; ; attempt++) {
+            try { return await send({ ...data, expected_updated_at: rec.updated_at ?? '' }); }
+            catch (err) {
+                if (!(err.status === 409 && err.code === 'STALE_RECORD')) throw err;
+                const now = await reload();
+                if (!now) throw new Error('यो अभिलेख अर्को प्रयोगकर्ताले हटाइसक्नुभएको छ।');
+                const clash = Object.keys(data).filter(k => k !== 'id' && !same(now[k], rec[k]) && !same(now[k], data[k]));
+                Object.assign(rec, now);
+                if (!clash.length && attempt < 2) continue;
+                form.querySelectorAll('[data-clash]').forEach(n => n.remove());
+                clash.forEach(k => {
+                    const el = form.elements[k]; if (!el) return;
+                    const n = document.createElement('div'); n.className = 'form-text text-danger small fw-bold font-devanagari'; n.dataset.clash = k;
+                    const opt = el.tagName === 'SELECT' ? Array.from(el.options).find(o => o.value === String(now[k] ?? '')) : null;
+                    n.textContent = `अर्को प्रयोगकर्ताले यसबीच यहाँ "${isBlank(now[k]) ? 'खाली' : opt ? opt.text : now[k]}" राख्नुभयो।`; el.insertAdjacentElement('afterend', n);
+                });
+                throw new Error('अर्को प्रयोगकर्ताले यही विवरण परिवर्तन गर्नुभयो; केही सुरक्षित भएको छैन। रातो टिप्पणी हेर्नुहोस्। तपाईंकै विवरण राख्न फेरि सुरक्षित गर्नुहोस्।');
+            }
+        }
+    }
+    function showWord(x, list) { return isBlank(x) ? '-' : esc(x) + (list.includes(x) ? '' : ' (सूचीमा छैन)'); }
+    function institutionStatusText(x) { return x === 'active' ? 'सक्रिय' : x === 'inactive' ? 'निष्क्रिय' : isBlank(x) ? 'तोकिएको छैन' : `अपरिचित: ${x}`; }
 
     /** Keeps a stored reference visible (and unchanged on save) even if its master item was deactivated. */
     function missingOpt(id, name, list) {
@@ -98,10 +169,12 @@ document.addEventListener('DOMContentLoaded', function() {
         if (result && result.success && result.user) {
             currentUser = mapApiUser(result.user);
             isApiAuthenticated = true;
-            try {
-                await ePalikaDB.loadReferenceData();
-            } catch (error) {
-                showToast(error.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error');
+            if (!currentUser.mustChangePassword) {   // C-03
+                try {
+                    await ePalikaDB.loadReferenceData();
+                } catch (error) {
+                    showToast(error.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error');
+                }
             }
             showInternalSystem();
             return true;
@@ -346,6 +419,8 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function syncDynamicPalikaIdentity() {
+        const otherPalika = !(localStorage.getItem('selected_palika_name') || 'बाणगंगा').includes('बाणगंगा');
+        if (otherPalika) ['selected_palika_name', 'selected_district_name', 'selected_province_name', 'selected_province_id'].forEach(k => localStorage.removeItem(k));
         const selPalika = localStorage.getItem('selected_palika_name');
         const selDist = localStorage.getItem('selected_district_name');
         const selProv = localStorage.getItem('selected_province_name');
@@ -390,9 +465,9 @@ document.addEventListener('DOMContentLoaded', function() {
             if (b.getAttribute('data-tab') === (activeTab || 'employees')) b.classList.add('active');
             else b.classList.remove('active');
         });
-        renderTab(activeTab || 'employees');
         window.scrollTo(0, 0);
-        if (currentUser.mustChangePassword && !document.getElementById('own-pass-form')) openChangeOwnPasswordModal();
+        if (currentUser.mustChangePassword) { if (!document.getElementById('own-pass-form')) openChangeOwnPasswordModal(); return; }   // C-03
+        renderTab(activeTab || 'employees');
     }
 
     function setupLandingPortal() {
@@ -571,10 +646,12 @@ document.addEventListener('DOMContentLoaded', function() {
                 currentUser = mapApiUser(result.user);
                 isApiAuthenticated = true;
                 if (targetTab) activeTab = targetTab;
-                try {
-                    await ePalikaDB.loadReferenceData();
-                } catch (refErr) {
-                    showToast(refErr.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error');
+                if (!currentUser.mustChangePassword) {
+                    try {
+                        await ePalikaDB.loadReferenceData();
+                    } catch (refErr) {
+                        showToast(refErr.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error');
+                    }
                 }
                 showInternalSystem();
                 showToast(`स्वागत छ! ${currentUser.name} को रूपमा प्रवेश हुनुभयो।`, 'success');
@@ -679,6 +756,11 @@ document.addEventListener('DOMContentLoaded', function() {
             if (window.NEPAL_PALIKAS_DATA && window.NEPAL_PALIKAS_DATA.provinces) {
                 const pObj = window.NEPAL_PALIKAS_DATA.provinces.find(p => p.id === provKey);
                 if (pObj) provName = pObj.name;
+            }
+
+            if (!palikaName.includes('बाणगंगा')) {   // C-29
+                showToast('यो प्रणालीमा हाल बाणगंगा नगरपालिकाको मात्र विवरण छ।', 'info');
+                return;
             }
 
             localStorage.setItem('selected_province_id', provKey);
@@ -889,9 +971,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 break;
             case 'palika_profile':
                 renderPalikaProfileTab();
+                if (ePalikaDB.getMunicipality()) ePalikaDB.refreshMunicipality().then(() => { if (activeTab === 'palika_profile') renderPalikaProfileTab(); }).catch(() => {});
                 break;
             case 'wards':
                 renderWardsTab();
+                ePalikaDB.refreshWards().then(() => { if (activeTab === 'wards') renderWardsTab(); }).catch(() => {});
                 break;
             case 'cooperative':
                 renderInstitutionTab('cooperative', 'सहकारी');
@@ -957,6 +1041,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
             const emp = selected ? { ...selected } : {};
             if (!selected) selectedEmployeeId = null;
+            selectedEmployeeVersion = selected ? (selected.updated_at ?? '') : null;   // C-08
             // Display age: from BS date of birth when determinable, else the stored value (never invented).
             if (emp.id) emp.age = emp.computed_age ?? ePalikaDB.calculateBsAge(emp.dob) ?? emp.age ?? null;
             const isPublic = (user && user.role === 'Public');
@@ -1008,6 +1093,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                         <option value="पुरुष" ${emp.gender==='पुरुष'?'selected':''}>पुरुष</option>
                                         <option value="महिला" ${emp.gender==='महिला'?'selected':''}>महिला</option>
                                         <option value="अन्य" ${emp.gender==='अन्य'?'selected':''}>अन्य</option>
+                                        ${missingWord(emp.gender, GENDERS)}
                                     </select>
                                 </div>
                             </td>
@@ -1078,8 +1164,9 @@ document.addEventListener('DOMContentLoaded', function() {
                             <td>
                                 <select id="f-staff-quota" class="form-field-select">
                                     <option value="" ${emp.id && !emp.staff_quota ? 'selected' : ''}>--</option>
-                                    <option value="हो" ${emp.staff_quota === 'हो' || emp.staff_quota === 'स्वीकृत' || (!emp.id && !emp.staff_quota) ? 'selected' : ''}>हो</option>
+                                    <option value="हो" ${emp.staff_quota === 'हो' || (!emp.id && !emp.staff_quota) ? 'selected' : ''}>हो</option>
                                     <option value="होइन" ${emp.staff_quota === 'होइन' ? 'selected' : ''}>होइन</option>
+                                    ${missingWord(emp.staff_quota, QUOTAS)}
                                 </select>
                             </td>
                             <td class="form-field-label">रमानाभई आएको मिति:</td>
@@ -1293,7 +1380,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     </button>
                 </div>
                 <div class="table-responsive">
-                    <table class="table-gov">
+                    <table class="table-gov table-gov-wide">
                         <thead>
                             <tr>
                                 <th class="sticky-col-sn">क्र.सं.</th>
@@ -1345,7 +1432,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                             ${is57Plus ? `<span class="badge bg-danger text-white ms-1 font-devanagari" style="font-size:0.68rem;"><i class="fa-solid fa-triangle-exclamation me-1"></i>५७+ वर्ष</span>` : ''}
                                         </td>
                                         <td>${empAge > 0 ? `<span class="${is57Plus ? 'fw-bold text-danger' : 'text-dark'}">${esc(empAge)} वर्ष</span>` : '-'}</td>
-                                        <td>${esc(e.gender || '-')}</td>
+                                        <td>${showWord(e.gender, GENDERS)}</td>
                                         <td><span class="badge bg-secondary-subtle text-dark">${esc(e.position_code || '-')}</span></td>
                                         <td>${esc(e.designation_name || '-')}</td>
                                         <td>${esc(e.level_name || '-')}</td>
@@ -1356,7 +1443,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                         <td>${esc(e.office_name || '-')}</td>
                                         <td><span class="badge bg-info-subtle text-dark">${esc(e.employment_type_name || '-')}</span></td>
                                         <td>${esc(e.service_type_name || '-')}</td>
-                                        <td><span class="badge ${e.staff_quota === 'हो' ? 'bg-success-subtle text-success' : 'bg-secondary-subtle text-dark'}">${esc(e.staff_quota || '-')}</span></td>
+                                        <td><span class="badge ${e.staff_quota === 'हो' ? 'bg-success-subtle text-success' : 'bg-secondary-subtle text-dark'}">${showWord(e.staff_quota, QUOTAS)}</span></td>
                                         <td><span class="badge bg-primary-subtle text-primary">${esc(e.duty_status || '-')}</span></td>
                                         <td>${e.email ? `<a href="mailto:${esc(encodeURIComponent(e.email).replace(/%40/g, '@'))}" class="text-decoration-none text-muted">${esc(e.email)}</a>` : '-'}</td>
                                         <td><span class="font-monospace">${esc(e.mobile_number || '-')}</span></td>
@@ -1483,6 +1570,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         // Fallback sanitizer on input, paste, and blur
         const sanitize = function() {
+            if (untouched(inp)) return;
             let val = inp.value;
             val = val.replace(/[०-९]/g, ch => NEP_DIGITS_TO_ENG[ch] || ch);
             val = val.replace(/[^0-9]/g, '');
@@ -1577,6 +1665,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         // Fallback sanitizer for paste, mobile input, and blur
         const sanitize = function() {
+            if (untouched(inp)) return;
             let val = inp.value;
             let result = '';
             for (let i = 0; i < val.length; i++) {
@@ -1601,6 +1690,7 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function attachEmployeeRefEvents() {
+        rememberLoaded(document.getElementById('ref-employee-form'));
         // Live Smart Nepali Unicode Transliteration for Employee Name
         const nameInput = document.getElementById('f-name-ne');
         const badgeToggle = document.getElementById('badge-toggle-unicode');
@@ -1648,7 +1738,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     const parts = clean.split(/[-/]/);
                     const yr = parseInt(parts[0], 10);
                     if (yr >= 1990 && yr <= 2095) {
-                        const currentBsYear = 2083;
+                        const currentBsYear = ePalikaDB.currentBsYear();   // W-2: was fixed to 2083
                         const age = currentBsYear - yr;
                         if (age >= 57) {
                             ageText.className = 'fw-bold text-danger font-devanagari ps-2';
@@ -1729,6 +1819,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     form.querySelectorAll('select').forEach(sel => {
                         sel.selectedIndex = 0;
                     });
+                    rememberLoaded(form);
 
                     // Reset age text display
                     const ageText = document.getElementById('f-age-text');
@@ -1857,19 +1948,57 @@ document.addEventListener('DOMContentLoaded', function() {
             if (btnDel.disabled) return;
             setBusy(btnDel, true);
             try {
-                await ePalikaDB.deleteEmployee(emp.id, reason);
+                await ePalikaDB.deleteEmployee(emp.id, reason, emp.updated_at);
                 mount.innerHTML = '';
                 selectedEmployeeId = null;
                 showToast(`कर्मचारी '${esc(emp.full_name_ne)}' (${esc(emp.employee_code)}) को रेकर्ड सफलतापूर्वक मेटाइयो (कारण: ${reason})।`, 'success');
                 renderEmployeesTab();
             } catch (err) {
                 showToast(err.message, 'error');
+                if (isStale(err)) { mount.innerHTML = ''; renderEmployeesTab(); return; }
                 setBusy(btnDel, false);
             }
         });
     }
 
+    // field sent to the server -> box of the employee form
+    const FIELD_ELEMENTS = {
+        employee_code: 'f-emp-code', serial_number: 'f-serial-no', full_name_ne: 'f-name-ne', gender: 'f-gender', dob: 'f-dob', age: 'f-dob', position_code: 'f-pos-code',
+        office_id: 'f-office', employment_type_id: 'f-employment-type', service_type_id: 'f-service-type', designation_id: 'f-designation', level_id: 'f-level', service_id: 'f-service',
+        group_id: 'f-group', qualification_id: 'f-qualification', department_id: 'f-department', ward_id: 'f-ward', staff_quota: 'f-staff-quota', duty_status: 'f-duty-status', email: 'f-email',
+        mobile_number: 'f-mobile', family_contact_number: 'f-family-contact', transferred_from_office: 'f-transferred-from', current_position_appointment_date: 'f-curr-app-date',
+        current_position_joining_date: 'f-curr-join-date', current_office_joining_date: 'f-office-join-date', transfer_release_date: 'f-transfer-date', initial_appointment_date: 'f-initial-app',
+        personnel_sheet_roll_no: 'f-sheet-roll', provident_fund_no: 'f-pf-no', cit_insurance_no: 'f-cit-no', investment_fund_no: 'f-inv-no'
+    };
+
     let employeeSaveInFlight = false;
+
+    /**
+     * W-1: the code typed in a "new employee" form belongs to a stored person. The form writes NOTHING to that person.
+     * After the user agrees, the stored record is opened, and only the boxes the user changed are put on top of it.
+     * Saving is then the ordinary Update: changed boxes only (an emptied box clears that field), with the version of the record just read.
+     */
+    async function openStoredForUsedCode(id, code, name) {
+        const stored = await ePalikaDB.getEmployeeById(id);          // the server checks the right to see it
+        if (!stored || String(stored.employee_code || '').trim().toUpperCase() !== code.toUpperCase()) throw new Error(`कोड '${code}' को रेकर्ड खोल्न सकिएन। केही परिवर्तन गरिएन।`);
+        const other = String(stored.full_name_ne || '').trim() !== name;
+        const typed = [...new Set(Object.values(FIELD_ELEMENTS))].map(elId => document.getElementById(elId)).filter(el => el && el.id !== 'f-emp-code' && !untouched(el)).map(el => [el.id, el.value]);
+        const ok = confirm(`कर्मचारी कोड '${code}' पहिले नै '${stored.full_name_ne}' को हो। केही सुरक्षित गरिएको छैन।\n`
+            + (other ? `\nसावधान: फारममा नाम '${name}' छ। फरक व्यक्ति हो भने Cancel थिचेर अर्को कोड राख्नुहोस्।\n` : '')
+            + `\n'${stored.full_name_ne}' को रेकर्ड खोल्ने? तपाईंले फेरेका कोठा मात्र त्यसमा राखिनेछन्। जाँचेर Update थिचेपछि मात्र सुरक्षित हुन्छ।`);
+        if (!ok) { showToast('केही परिवर्तन गरिएन।', 'info'); return; }
+        selectedEmployeeId = Number(id);
+        await renderEmployeesTab();
+        const codeBox = document.getElementById('f-emp-code');
+        if (selectedEmployeeId !== Number(id) || !codeBox || codeBox.value.trim().toUpperCase() !== code.toUpperCase()) throw new Error(`कोड '${code}' को रेकर्ड खोल्न सकिएन। केही परिवर्तन गरिएन।`);
+        typed.forEach(([elId, value]) => {
+            const el = document.getElementById(elId), before = el.value;
+            el.value = value;
+            if (el.value !== value) el.value = before;               // a list without that choice keeps the stored one
+            if (elId === 'f-dob') el.dispatchEvent(new Event('input'));   // the age beside the box
+        });
+        showToast(`'${stored.full_name_ne}' को रेकर्ड खोलियो। अझै सुरक्षित भएको छैन; जाँचेर Update थिच्नुहोस्।`, 'info');
+    }
 
     async function saveOrUpdateEmployee(isUpdate) {
         if (employeeSaveInFlight) return;               // prevent duplicate submissions
@@ -1877,7 +2006,7 @@ document.addEventListener('DOMContentLoaded', function() {
         let name = document.getElementById('f-name-ne').value.trim();
 
         // Ensure any remaining Roman text in employee name is transliterated before saving
-        if (name && window.NepaliUnicode && /[a-zA-Z]/.test(name)) {
+        if (name && !(isUpdate && untouched(document.getElementById('f-name-ne'))) && window.NepaliUnicode && /[a-zA-Z]/.test(name)) {
             name = NepaliUnicode.transliterateText(name);
             const nameInp = document.getElementById('f-name-ne');
             if (nameInp) nameInp.value = name;
@@ -1944,6 +2073,10 @@ document.addEventListener('DOMContentLoaded', function() {
         // stored value is left untouched (never fabricated).
         const derivedAge = ePalikaDB.calculateBsAge(data.dob);
         if (derivedAge !== null) data.age = derivedAge;
+        if (isUpdate) {
+            Object.keys(data).forEach(k => { if (untouched(document.getElementById(FIELD_ELEMENTS[k]))) delete data[k]; });
+            if (!Object.keys(data).length) { showToast('कुनै परिवर्तन छैन।', 'info'); return; }
+        }
 
         const btnSave = document.getElementById('btn-ref-save');
         const btnUpdate = document.getElementById('btn-ref-update');
@@ -1955,7 +2088,16 @@ document.addEventListener('DOMContentLoaded', function() {
         try {
             let res;
             if (isUpdate) {
-                res = await ePalikaDB.updateEmployee(selectedEmployeeId, data);
+                try {
+                    res = await ePalikaDB.updateEmployee(selectedEmployeeId, selectedEmployeeVersion === null ? data : { ...data, expected_updated_at: selectedEmployeeVersion });
+                } catch (err) {
+                    if (err.status === 409 && err.code === 'STALE_RECORD') {   // C-08: someone else saved first; show their version, keep nothing silently
+                        showToast(err.message, 'error');
+                        await renderEmployeesTab();
+                        return;
+                    }
+                    throw err;
+                }
                 showToast(`कर्मचारी '${name}' को विवरण अद्यावधिक (Updated) भयो।`, 'success');
             } else {
                 try {
@@ -1963,12 +2105,10 @@ document.addEventListener('DOMContentLoaded', function() {
                     showToast(`नयाँ कर्मचारी '${name}' (${code}) सुरक्षित गरियो।`, 'success');
                 } catch (err) {
                     // Previous behaviour silently overwrote the record that owned this code.
-                    // Now the user must confirm explicitly before that record is updated.
+                    // Now nothing is written from this form; the stored record is opened for an ordinary Update.
                     if (err.status === 409 && err.code === 'DUPLICATE_CODE' && err.data.existing_id && can('employees.write')) {
-                        const ok = confirm(`${err.message}\n\nके त्यही रेकर्डलाई यो फारमको विवरणले अद्यावधिक (Update) गर्ने?`);
-                        if (!ok) { showToast('केही परिवर्तन गरिएन।', 'info'); return; }
-                        res = await ePalikaDB.updateEmployee(err.data.existing_id, data);
-                        showToast(`कर्मचारी कोड '${code}' को अवस्थित रेकर्ड अद्यावधिक गरियो।`, 'info');
+                        await openStoredForUsedCode(err.data.existing_id, code, name);
+                        return;
                     } else {
                         throw err;
                     }
@@ -2006,7 +2146,7 @@ document.addEventListener('DOMContentLoaded', function() {
         return {
             id: u.id, user_code: u.username, name: u.fullName, role: ROLE_DISPLAY[u.role] || (u.roleRaw || '-'),
             roleCode: u.role, mobile_number: u.mobileNumber || '-', wardId: u.wardId, status: u.status,
-            institutionCategory: u.institutionCategory, institutionId: u.institutionId
+            institutionCategory: u.institutionCategory, institutionId: u.institutionId, version: u.version
         };
     }
 
@@ -2189,11 +2329,11 @@ document.addEventListener('DOMContentLoaded', function() {
                             <table class="table-gov">
                                 <thead>
                                     <tr>
-                                        <th>User ID (Username)</th>
+                                        <th>User ID</th>
                                         <th>नाम</th>
-                                        <th>तोकिएको भूमिका (Assigned Role)</th>
+                                        <th>भूमिका (Role)</th>
                                         <th>मोबाईल नं</th>
-                                        <th>कार्य (Action)</th>
+                                        <th>कार्य</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -2202,7 +2342,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                             <td>
                                                 <code class="fw-bold fs-6 text-primary">${esc(u.user_code)}</code>
                                             </td>
-                                            <td class="fw-bold text-dark">${esc(u.name)} ${Number(u.status) === 1 ? '' : '<span class="badge bg-secondary">निष्क्रिय</span>'}</td>
+                                            <td class="fw-bold text-dark text-wrap">${esc(u.name)} ${Number(u.status) === 1 ? '' : '<span class="badge bg-secondary">निष्क्रिय</span>'}</td>
                                             <td>
                                                 <span class="badge ${u.role === 'Super Admin' ? 'bg-danger' : 'bg-primary-subtle text-primary'} border px-2 py-1">
                                                     ${esc(u.role)}
@@ -2378,8 +2518,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (!name) return;
                 setBusy(btn, true);
                 try {
-                    await ePalikaDB.addMasterItem(category, name);
-                    showToast(`नयाँ ${catLabel} '${name}' सफलतापूर्वक थप गरियो।`, 'success');
+                    const done = await addMasterName(category, name, `नयाँ ${catLabel} '${name}' सफलतापूर्वक थप गरियो।`);
+                    if (!done) { showToast('केही परिवर्तन गरिएन।', 'info'); setBusy(btn, false); return; }
+                    showToast(done, 'success');
                     renderSettingMasterManager(category);
                 } catch (err) {
                     showToast(firstFieldError(err), 'error');
@@ -2394,11 +2535,12 @@ document.addEventListener('DOMContentLoaded', function() {
                     if (!confirm(`के तपाईं निश्चित हुनुहुन्छ? '${name}' लाई ${catLabel} सूचीबाट हटाउन चाहनुहुन्छ?`)) return;
                     setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
                     try {
-                        await ePalikaDB.deleteMasterItem(category, id);
+                        await ePalikaDB.deleteMasterItem(category, id, name);
                         showToast(`'${name}' सफलतापूर्वक हटाइयो।`, 'info');
                         renderSettingMasterManager(category);
                     } catch (err) {
                         showToast(err.message, 'error');
+                        if (isStale(err)) { await ePalikaDB.refreshMasters().catch(() => {}); renderSettingMasterManager(category); return; }
                         setBusy(this, false);
                     }
                 });
@@ -2572,11 +2714,12 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (!confirm(`के तपाईं प्रयोगकर्ता '${name}' को खाता निष्क्रिय गर्न चाहनुहुन्छ? (अभिलेख मेटिँदैन, लगईन बन्द हुन्छ)`)) return;
                 setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
                 try {
-                    await ePalikaDB.deleteUser(uid);
+                    await ePalikaDB.deleteUser(uid, (users.find(x => x.id === uid) || {}).version);
                     showToast(`प्रयोगकर्ता '${name}' निष्क्रिय गरियो।`, 'success');
                     renderSettingsTab();
                 } catch (err) {
                     showToast(err.message, 'error');
+                    if (isStale(err)) { renderSettingsTab(); return; }
                     setBusy(this, false);
                 }
             });
@@ -2687,12 +2830,13 @@ document.addEventListener('DOMContentLoaded', function() {
             if (newRole === 'Institution User') { body.institution_category = instCat.value; body.institution_id = Number(instSel.value) || null; }
             setBusy(btn, true);
             try {
-                await ePalikaDB.updateUser(uid, body);
+                await ePalikaDB.updateUser(uid, target && target.version !== undefined ? { ...body, expected_version: target.version } : body);
                 mount.innerHTML = '';
                 showToast(`कर्मचारी '${name}' को भूमिका '${newRole}' मा सफलतापूर्वक परिवर्तन भयो!`, 'success');
                 renderSettingsTab();
             } catch (err) {
                 showToast(firstFieldError(err), 'error');
+                if (isStale(err)) { mount.innerHTML = ''; renderSettingsTab(); return; }
                 setBusy(btn, false);
             }
         });
@@ -2746,8 +2890,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     <div class="modal-content border-0 shadow-lg">
                         <div class="modal-header bg-navy text-white py-2" style="background:#0f3460;">
                             <h6 class="modal-title font-devanagari text-white mb-0"><i class="fa-solid fa-key me-2"></i> मेरो पासवर्ड परिवर्तन</h6>
-                            <button type="button" class="btn-close btn-close-white" data-close-own="1"></button>
+                            ${currentUser.mustChangePassword ? '' : '<button type="button" class="btn-close btn-close-white" data-close-own="1"></button>'}
                         </div>
+                        ${currentUser.mustChangePassword ? '<div class="alert alert-warning small m-3 mb-0">अस्थायी पासवर्ड: प्रणाली प्रयोग गर्नुअघि नयाँ पासवर्ड राख्नुहोस्।</div>' : ''}
                         <form id="own-pass-form" class="modal-body p-4 bg-light">
                             <div class="mb-3"><label class="form-label small fw-bold">हालको पासवर्ड:</label>
                                 <input type="password" id="own-pass-current" class="form-control" autocomplete="current-password" required></div>
@@ -2771,9 +2916,14 @@ document.addEventListener('DOMContentLoaded', function() {
             if (n1 !== n2) { showToast('नयाँ पासवर्ड मिलेन।', 'error'); return; }
             setBusy(btn, true);
             try {
+                const forced = !!currentUser.mustChangePassword;
                 const r = await ePalikaDB.changeOwnPassword(cur, n1);
                 if (r.user) currentUser = mapApiUser(r.user);
                 mount.innerHTML = '';
+                if (forced && !currentUser.mustChangePassword) {   // C-03: now the server gives data
+                    try { await ePalikaDB.loadReferenceData(); } catch (refErr) { showToast(refErr.message || 'सन्दर्भ विवरण लोड हुन सकेन।', 'error'); }
+                    showInternalSystem();
+                }
                 showToast('पासवर्ड परिवर्तन भयो। अन्य सबै Session बन्द गरिएको छ।', 'success');
             } catch (err) {
                 showToast(firstFieldError(err), 'error');
@@ -2943,7 +3093,7 @@ document.addEventListener('DOMContentLoaded', function() {
     function openMunicipalityModal() {
         const mount = document.getElementById('ward-modal-mount');
         if (!mount) return;
-        const mun = ePalikaDB.getMunicipality() || {};
+        const mun = { ...(ePalikaDB.getMunicipality() || {}) };
         mount.innerHTML = `
             <div class="modal fade show d-block" style="background:rgba(0,0,0,0.55);" tabindex="-1">
                 <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable">
@@ -2973,6 +3123,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
             </div>`;
         mount.querySelectorAll('[data-close-mun]').forEach(b => b.addEventListener('click', () => { mount.innerHTML = ''; }));
+        rememberLoaded(document.getElementById('mun-edit-form'));
         document.getElementById('mun-edit-form').addEventListener('submit', async function(e) {
             e.preventDefault();
             const btn = document.getElementById('btn-mun-save');
@@ -2981,9 +3132,12 @@ document.addEventListener('DOMContentLoaded', function() {
             const data = {};
             MUNICIPALITY_FORM_FIELDS.forEach(([k]) => { data[k] = String(fd.get(k) || '').trim(); });
             data.profile_summary = String(fd.get('profile_summary') || '').trim();
+            Object.keys(data).forEach(k => { if (untouched(this.elements[k])) delete data[k]; });
+            if (!Object.keys(data).length) { showToast('कुनै परिवर्तन छैन।', 'info'); return; }
             setBusy(btn, true);
             try {
-                await ePalikaDB.updateMunicipality(data);
+                if (mun.id) await saveVersioned(this, mun, data, b => ePalikaDB.updateMunicipality(b), () => ePalikaDB.refreshMunicipality());
+                else await ePalikaDB.updateMunicipality(data);
                 mount.innerHTML = '';
                 showToast('पालिका प्रोफाइल अद्यावधिक भयो।', 'success');
                 renderPalikaProfileTab();
@@ -3025,7 +3179,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <div>
                                 <div class="d-flex justify-content-between align-items-center mb-2">
                                     <span class="badge bg-primary font-devanagari">वडा नं. ${esc(w.ward_number)}</span>
-                                    <span class="text-muted small">जनसंख्या: ${w.population ? esc(Number(w.population).toLocaleString('ne-NP')) : '-'}</span>
+                                    <span class="text-muted small">जनसंख्या: ${showNumber(w.population)}</span>
                                 </div>
                                 <h6 class="fw-bold text-dark mb-2">${esc(w.office_name_ne)}</h6>
                                 <div class="small text-muted mb-2"><i class="fa-solid fa-location-dot text-danger me-1"></i> ${esc(w.address || '-')}</div>
@@ -3064,7 +3218,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const mount = document.getElementById('ward-modal-mount');
         if (!mount) return;
 
-        const ward = wardId ? ePalikaDB.getWardById(wardId) : null;
+        const stored = wardId ? ePalikaDB.getWardById(wardId) : null, ward = stored ? { ...stored } : null;   // a copy: the form keeps the version it was opened with
+        if (wardId && !ward) { showToast('यो वडा सक्रिय सूचीमा छैन (हटाइएको हुन सक्छ)। पृष्ठ फेरि खोल्नुहोस्।', 'error'); return; }
         const isEdit = !!ward;
         const isWardUser = !can('wards.manage');
 
@@ -3090,7 +3245,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <div class="row g-3">
                                     <div class="col-md-3">
                                         <label class="form-label font-devanagari small fw-bold text-dark">वडा नं. (Ward No): <span class="text-danger">*</span></label>
-                                        <input type="number" name="ward_number" class="form-control form-control-sm" value="${ward ? v('ward_number') : nextWardNum}" required min="1" max="99" ${isWardUser ? 'readonly' : ''}>
+                                        ${numberInput('ward_number', ward ? ward.ward_number : nextWardNum, { min: 1, max: 99, attrs: `required ${isWardUser ? 'readonly' : ''}` })}
                                     </div>
                                     <div class="col-md-9">
                                         <label class="form-label font-devanagari small fw-bold text-dark">वडा कार्यालयको नाम: <span class="text-danger">*</span></label>
@@ -3103,7 +3258,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label font-devanagari small fw-bold text-dark">जनसंख्या (Population):</label>
-                                        <input type="number" name="population" class="form-control form-control-sm" value="${v('population')}" min="0" placeholder="उदा: 6850">
+                                        ${numberInput('population', ward && ward.population, { max: 10000000, attrs: 'placeholder="उदा: 6850"' })}
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label font-devanagari small fw-bold text-dark">कार्यालय फोन नं:</label>
@@ -3165,6 +3320,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         // Form submit handler
         const form = document.getElementById('ward-edit-form');
+        if (isEdit) rememberLoaded(form);
         form.addEventListener('submit', async function(e) {
             e.preventDefault();
             const btn = document.getElementById('btn-ward-save');
@@ -3173,10 +3329,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const t = k => (formData.get(k) ? String(formData.get(k)).trim() : '');
             const data = {
                 id: formData.get('id') ? Number(formData.get('id')) : null,
-                ward_number: Number(formData.get('ward_number')),
+                ward_number: typedNumber(t('ward_number')),
                 office_name_ne: t('office_name_ne'),
                 address: t('address'),
-                population: t('population') === '' ? null : Number(t('population')),
+                population: typedNumber(t('population')),
                 contact_number: t('contact_number'),
                 chairperson_name: t('chairperson_name'),
                 chairperson_phone: t('chairperson_phone'),
@@ -3184,10 +3340,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 secretary_phone: t('secretary_phone')
             };
             if (isWardUser) delete data.ward_number;
+            if (isEdit) Object.keys(data).forEach(k => { if (k !== 'id' && untouched(form.elements[k])) delete data[k]; });
+            if (isEdit && Object.keys(data).length < 2) { showToast('कुनै परिवर्तन छैन।', 'info'); return; }
 
             setBusy(btn, true);
             try {
-                await ePalikaDB.saveWard(data);
+                if (isEdit) await saveVersioned(form, ward, data, b => ePalikaDB.saveWard(b), async () => { await ePalikaDB.refreshWards(); return ePalikaDB.getWardById(ward.id); });
+                else await ePalikaDB.saveWard(data);
                 mount.innerHTML = '';
                 showToast(`वडा नं. ${data.ward_number || (ward && ward.ward_number) || ''} को विवरण सफलतापूर्वक सुरक्षित गरियो।`, 'success');
                 renderWardsTab();
@@ -3199,15 +3358,17 @@ document.addEventListener('DOMContentLoaded', function() {
     };
 
     window.deleteWardItem = async function(wardId, wardNumber) {
+        const shown = ePalikaDB.getWardById(wardId), mountW = document.getElementById('ward-modal-mount');   // round 4.3: the version on the screen, taken before the question
         if (!confirm(`के तपाईं निश्चित रूपमा वडा नं. ${wardNumber} को सम्पूर्ण अभिलेख हटाउन (Delete गर्न) चाहनुहुन्छ?`)) return;
         try {
-            await ePalikaDB.deleteWard(wardId);
+            await ePalikaDB.deleteWard(wardId, shown ? shown.updated_at : undefined);
             const mount = document.getElementById('ward-modal-mount');
             if (mount) mount.innerHTML = '';
             showToast(`वडा नं. ${wardNumber} सफलतापूर्वक हटाइयो।`, 'info');
             renderWardsTab();
         } catch (err) {
             showToast(err.message, 'error');
+            if (isStale(err)) { if (mountW) mountW.innerHTML = ''; await ePalikaDB.refreshWards().catch(() => {}); renderWardsTab(); }
         }
     };
 
@@ -3265,9 +3426,9 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <td>${esc(inst.address || '-')}</td>
                                 <td>${esc(inst.contact_person || '-')}</td>
                                 <td>${esc(inst.contact_phone || '-')}</td>
-                                <td>${esc(inst.members_count ?? '-')}</td>
-                                <td class="fw-semibold">${inst.capital_investment ? esc(Number(inst.capital_investment).toLocaleString('ne-NP')) : '-'}</td>
-                                <td>${inst.status === 'inactive' ? '<span class="badge bg-secondary-subtle text-dark">निष्क्रिय</span>' : '<span class="badge bg-success-subtle text-success">सक्रिय</span>'}</td>
+                                <td>${showNumber(inst.members_count, true)}</td>
+                                <td class="fw-semibold">${showNumber(inst.capital_investment)}</td>
+                                <td><span class="badge ${inst.status === 'active' ? 'bg-success-subtle text-success' : inst.status === 'inactive' ? 'bg-secondary-subtle text-dark' : 'bg-warning-subtle text-dark'}">${esc(institutionStatusText(inst.status))}</span></td>
                                 ${canWrite || canDelete ? `<td class="text-nowrap">
                                     ${canWrite ? `<button class="btn btn-sm btn-outline-primary py-0 px-2 btn-inst-edit" data-id="${Number(inst.id)}" title="सम्पादन"><i class="fa-solid fa-pen-to-square"></i></button>` : ''}
                                     ${canDelete ? `<button class="btn btn-sm btn-outline-danger py-0 px-2 btn-inst-del" data-id="${Number(inst.id)}" title="हटाउनुहोस्"><i class="fa-solid fa-trash"></i></button>` : ''}
@@ -3291,10 +3452,10 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!inst || !confirm(`के तपाईं '${inst.name_ne}' को अभिलेख हटाउन चाहनुहुन्छ?`)) return;
             setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
             try {
-                await ePalikaDB.deleteInstitution(categoryKey, inst.id);
+                await ePalikaDB.deleteInstitution(categoryKey, inst.id, inst.updated_at);
                 showToast(`'${inst.name_ne}' हटाइयो।`, 'info');
                 renderInstitutionTab(categoryKey, categoryName);
-            } catch (err) { showToast(err.message, 'error'); setBusy(this, false); }
+            } catch (err) { showToast(err.message, 'error'); if (isStale(err)) { renderInstitutionTab(categoryKey, categoryName); return; } setBusy(this, false); }
         }));
     }
 
@@ -3302,9 +3463,12 @@ document.addEventListener('DOMContentLoaded', function() {
         const mount = document.getElementById('ward-modal-mount');
         if (!mount) return;
         const isEdit = !!inst;
+        if (inst) inst = { ...inst };
         const limited = (getCurrentUserSafe() || {}).role === 'Institution User';
         const user = getCurrentUserSafe() || {};
         const wards = ePalikaDB.getWards().filter(w => user.role !== 'Ward User' || Number(w.id) === Number(user.wardId));
+        const wardMissing = isEdit && !isBlank(inst.ward_id) && !wards.some(w => Number(w.id) === Number(inst.ward_id));
+        const statusKnown = !isEdit || ['active', 'inactive'].includes(inst.status);
         const v = k => esc(inst && inst[k] !== null && inst[k] !== undefined ? inst[k] : '');
         const ro = k => (limited && !['address', 'contact_person', 'contact_phone', 'members_count', 'capital_investment'].includes(k)) ? 'disabled' : '';
         mount.innerHTML = `
@@ -3321,20 +3485,22 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <div class="col-md-8"><label class="form-label small fw-bold">संस्थाको नाम: <span class="text-danger">*</span></label><input name="name_ne" id="inst_name_ne" class="form-control form-control-sm font-devanagari" value="${v('name_ne')}" required maxlength="300" ${ro('name_ne')}></div>
                                 <div class="col-md-4"><label class="form-label small fw-bold">वडा:</label>
                                     <select name="ward_id" class="form-select form-select-sm" ${ro('ward_id')}>
-                                        ${user.role === 'Ward User' ? '' : '<option value="">-- नतोकिएको --</option>'}
+                                        ${user.role === 'Ward User' ? '' : `<option value="">-- नतोकिएको${inst && isBlank(inst.ward_id) && !isBlank(inst.ward_number) ? ` (पुरानो अभिलेखमा वडा नं. ${esc(inst.ward_number)})` : ''} --</option>`}
                                         ${wards.map(w => `<option value="${Number(w.id)}" ${inst && Number(inst.ward_id) === Number(w.id) ? 'selected' : ''}>वडा नं. ${esc(w.ward_number)}</option>`).join('')}
-                                    </select></div>
+                                        ${wardMissing ? `<option value="${esc(inst.ward_id)}" selected>${isBlank(inst.ward_number) ? '' : `वडा नं. ${esc(inst.ward_number)}, `}ID ${esc(inst.ward_id)} (सक्रिय सूचीमा छैन)</option>` : ''}
+                                    </select>${wardMissing ? legacyNote('ward_id', 'यो वडा हटाइएको छ वा भेटिएन। नछोए जस्ताको तस्तै रहन्छ; सच्याउन सक्रिय वडा छान्नुहोस्।') : ''}</div>
                                 <div class="col-md-8"><label class="form-label small fw-bold">ठेगाना:</label><input name="address" id="inst_address" class="form-control form-control-sm font-devanagari" value="${v('address')}" maxlength="300"></div>
                                 <div class="col-md-6"><label class="form-label small fw-bold">सम्पर्क व्यक्ति:</label><input name="contact_person" id="inst_contact_person" class="form-control form-control-sm font-devanagari" value="${v('contact_person')}" maxlength="200"></div>
                                 <div class="col-md-6"><label class="form-label small fw-bold">सम्पर्क फोन:</label><input name="contact_phone" class="form-control form-control-sm font-monospace" value="${v('contact_phone')}" maxlength="50"></div>
                                 <div class="col-md-4"><label class="form-label small fw-bold">दर्ता मिति (YYYY-MM-DD):</label><input name="registration_date" class="form-control form-control-sm font-monospace" value="${v('registration_date')}" maxlength="10" ${ro('registration_date')}></div>
-                                <div class="col-md-4"><label class="form-label small fw-bold">सदस्य संख्या:</label><input type="number" min="0" name="members_count" class="form-control form-control-sm" value="${v('members_count')}"></div>
-                                <div class="col-md-4"><label class="form-label small fw-bold">पुँजी लगानी (रू):</label><input type="number" min="0" step="0.01" name="capital_investment" class="form-control form-control-sm" value="${v('capital_investment')}"></div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">सदस्य संख्या:</label>${numberInput('members_count', inst && inst.members_count, { max: 100000000 })}</div>
+                                <div class="col-md-4"><label class="form-label small fw-bold">पुँजी लगानी (रू):</label>${numberInput('capital_investment', inst && inst.capital_investment, { max: 1e13, decimals: 2 })}</div>
                                 <div class="col-md-4"><label class="form-label small fw-bold">स्थिति:</label>
                                     <select name="status" class="form-select form-select-sm" ${ro('status')}>
-                                        <option value="active" ${!inst || inst.status !== 'inactive' ? 'selected' : ''}>सक्रिय</option>
+                                        ${statusKnown ? '' : `<option value="${isBlank(inst.status) ? '' : esc(inst.status)}" selected>${esc(institutionStatusText(inst.status))}</option>`}
+                                        <option value="active" ${!inst || inst.status === 'active' ? 'selected' : ''}>सक्रिय</option>
                                         <option value="inactive" ${inst && inst.status === 'inactive' ? 'selected' : ''}>निष्क्रिय</option>
-                                    </select></div>
+                                    </select>${statusKnown ? '' : legacyNote('status', 'पुरानो अवस्था प्रणालीले चिन्दैन। सक्रिय हो वा होइन भन्न सकिँदैन; सच्याउन सही अवस्था छान्नुहोस्।')}</div>
                             </div></div>
                             <div class="modal-footer bg-white py-2 px-3">
                                 <button type="button" class="btn btn-sm btn-secondary" data-close-inst="1">रद्द गर्नुहोस्</button>
@@ -3348,22 +3514,24 @@ document.addEventListener('DOMContentLoaded', function() {
         if (window.NepaliUnicode) ['inst_name_ne', 'inst_address', 'inst_contact_person'].forEach(id => {
             const el = document.getElementById(id); if (el && !el.disabled) NepaliUnicode.attach(el, { showToggle: false, enabled: true });
         });
+        if (isEdit) rememberLoaded(document.getElementById('inst-edit-form'));
         document.getElementById('inst-edit-form').addEventListener('submit', async function(e) {
             e.preventDefault();
             const btn = document.getElementById('btn-inst-save');
             if (btn.disabled) return;
             const data = {};
             Array.from(this.elements).forEach(el => {
-                if (!el.name || el.disabled) return;
+                if (!el.name || el.disabled || (isEdit && untouched(el))) return;
                 const val = String(el.value || '').trim();
-                if (['ward_id', 'members_count'].includes(el.name)) data[el.name] = val === '' ? null : Number(val);
-                else if (el.name === 'capital_investment') data[el.name] = val === '' ? null : Number(val);
+                if (['ward_id', 'members_count', 'capital_investment'].includes(el.name)) data[el.name] = typedNumber(val);
                 else data[el.name] = val;
             });
+            if (isEdit && !Object.keys(data).length) { showToast('कुनै परिवर्तन छैन।', 'info'); return; }
             if (isEdit) data.id = inst.id;
             setBusy(btn, true);
             try {
-                await ePalikaDB.saveInstitution(categoryKey, data);
+                if (isEdit) await saveVersioned(this, inst, data, b => ePalikaDB.saveInstitution(categoryKey, b), async () => (await ePalikaDB.getInstitutions(categoryKey)).find(x => Number(x.id) === Number(inst.id)) || null);
+                else await ePalikaDB.saveInstitution(categoryKey, data);
                 mount.innerHTML = '';
                 showToast(isEdit ? 'संस्था विवरण अद्यावधिक भयो।' : 'नयाँ संस्था दर्ता भयो।', 'success');
                 renderInstitutionTab(categoryKey, categoryName);
@@ -3382,7 +3550,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     function exportInstitutionsToCSV(categoryKey, categoryName, list) {
         const header = ['क्र.सं.', 'दर्ता नं', 'संस्थाको नाम', 'वडा नं', 'ठेगाना', 'सम्पर्क व्यक्ति', 'सम्पर्क फोन', 'दर्ता मिति', 'सदस्य संख्या', 'पुँजी लगानी (रू)', 'स्थिति'];
-        const rows = list.map((i, idx) => [idx + 1, i.reg_number, i.name_ne, i.ward_number, i.address, i.contact_person, i.contact_phone, i.registration_date, i.members_count, i.capital_investment, i.status === 'inactive' ? 'निष्क्रिय' : 'सक्रिय']);
+        const rows = list.map((i, idx) => [idx + 1, i.reg_number, i.name_ne, i.ward_number, i.address, i.contact_person, i.contact_phone, i.registration_date, i.members_count, i.capital_investment, institutionStatusText(i.status)]);
         const csv = '﻿' + [header, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
         const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
         const link = document.createElement('a');
@@ -3493,8 +3661,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (!name) return;
                 setBusy(btn, true);
                 try {
-                    await ePalikaDB.addMasterItem(type, name);
-                    showToast(`नयाँ ${label} '${name}' थप गरियो।`, 'success');
+                    const done = await addMasterName(type, name, `नयाँ ${label} '${name}' थप गरियो।`);
+                    if (!done) { showToast('केही परिवर्तन गरिएन।', 'info'); setBusy(btn, false); return; }
+                    showToast(done, 'success');
                     renderMasterModalContent();
                     refreshParentTab();
                 } catch (err) {
@@ -3511,12 +3680,13 @@ document.addEventListener('DOMContentLoaded', function() {
                     if (!confirm(`के तपाईं निश्चित हुनुहुन्छ? '${name}' लाई ${label} सूचीबाट हटाउन चाहनुहुन्छ?`)) return;
                     setBusy(this, true, '<i class="fa-solid fa-spinner fa-spin"></i>');
                     try {
-                        await ePalikaDB.deleteMasterItem(type, id);
+                        await ePalikaDB.deleteMasterItem(type, id, name);
                         showToast(`'${name}' हटाइयो।`, 'info');
                         renderMasterModalContent();
                         refreshParentTab();
                     } catch (err) {
                         showToast(err.message, 'error');
+                        if (isStale(err)) { await ePalikaDB.refreshMasters().catch(() => {}); renderMasterModalContent(); refreshParentTab(); return; }
                         setBusy(this, false);
                     }
                 });
@@ -3691,6 +3861,8 @@ document.addEventListener('DOMContentLoaded', function() {
         level_name: ['तह', 'श्रेणी', 'तह/श्रेणी', 'level', 'rank', 'level_name'],
         department_name: ['शाखा', 'शाखा/वडा', 'विभाग', 'department', 'branch', 'section', 'department_name'],
         office_name: ['कार्यालय', 'कार्यालयको नाम', 'office', 'office_name'],
+        // the ward where the employee works; resolveImportWard() turns it into ward_id
+        ward_text: ['कार्यरत वडा', 'कार्यरत वडा नं', 'कार्यरत वडा नं.', 'वडा', 'वडा नं', 'वडा नं.', 'वडा नम्बर', 'वडा कार्यालय', 'ward', 'ward no', 'ward no.', 'ward number', 'ward_number'],
         employment_type_name: ['स्थायी/करार', 'रोजगार प्रकार', 'स्थायी करार', 'employment type', 'employment_type', 'type'],
         service_type_name: ['सेवाको किसिम', 'सेवा प्रकार', 'service type', 'service_type', 'service_type_name'],
         service_name: ['सेवा', 'सेवाको नाम', 'service', 'service_name'],
@@ -3718,14 +3890,52 @@ document.addEventListener('DOMContentLoaded', function() {
     const IMPORT_IGNORED_HEADERS = ['स्थिति', 'status'];
     const DATE_FIELDS_FOR_IMPORT = ['dob', 'current_position_appointment_date', 'current_position_joining_date', 'current_office_joining_date', 'transfer_release_date', 'initial_appointment_date'];
 
+    // Ward number in a cell: "वडा नं. ०३", "३ नं. वडा कार्यालय", "Ward 3"; with bareAllowed also 3 or ३. null = not a ward number.
+    function wardNumberFromText(text, bareAllowed) {
+        const s = ePalikaDB.toEnglishDigits(text).replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const m = /^(?:वडा|ward) ?(?:कार्यालय )?(?:नं|न|नम्बर|no|number)?[ .:-]*0*(\d{1,2}) ?(?:को )?(?:कार्यालय)?$/.exec(s)
+            || /^0*(\d{1,2}) ?(?:नं|न|नम्बर)?[ .]*वडा ?(?:कार्यालय)?$/.exec(s)
+            || (bareAllowed && /^0*(\d{1,2})(?:\.0+)?$/.exec(s));
+        return m ? Number(m[1]) : null;
+    }
+
+    // Sets rec.ward_id from the ward column, or from a branch cell that holds a ward ("शाखा/वडा": "वडा नं. ०३").
+    // A ward that cannot be resolved makes the row an error: it must not be saved without its ward.
+    function resolveImportWard(rec) {
+        const wards = ePalikaDB.getWards() || [];
+        const same = (a, b) => String(a || '').trim().replace(/\s+/g, ' ') === String(b || '').trim().replace(/\s+/g, ' ');
+        const byNumber = n => wards.find(w => Number(w.ward_number) === n);
+        if (/^(-|छैन)$/.test(rec.ward_text || '')) delete rec.ward_text;
+        const found = [];
+        if (rec.ward_text) {
+            const n = wardNumberFromText(rec.ward_text, true);
+            found.push(n === null ? wards.find(w => w.office_name_ne && same(w.office_name_ne, rec.ward_text)) : byNumber(n));
+        }
+        const branchWard = rec.department_name ? wardNumberFromText(rec.department_name, false) : null;
+        if (branchWard !== null) {
+            found.push(byNumber(branchWard));
+            if (!rec.ward_text) rec.ward_text = rec.department_name;
+            // A ward is not a branch: keep the text as branch only if the office put it in the branch list.
+            if (!(ePalikaDB.getMasters().departments || []).some(d => same(d.name_ne, rec.department_name))) delete rec.department_name;
+        }
+        if (!found.length) return;
+        if (found.some(w => !w)) rec.ward_error = 'यो वडा सूचीमा छैन';
+        else if (found.some(w => w.id !== found[0].id)) rec.ward_error = 'वडा र शाखा column मा फरक वडा छ';
+        // The server refuses a ward_id that is not a number. A bare number would be taken as a ward id, so text is sent.
+        rec.ward_id = rec.ward_error ? 'वडा: ' + rec.ward_text : found[0].id;
+        if (!rec.ward_error) rec.ward_text = 'वडा नं. ' + found[0].ward_number;
+    }
+
+    // W-3: a column title is recognised in spite of invisible signs or double spaces; otherwise the code column was lost and new codes were given
+    const headKey = k => String(k).replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
     function mapImportRow(row) {
         const lowerKeyMap = {};
-        Object.keys(row).forEach(k => { lowerKeyMap[String(k).trim().toLowerCase()] = k; });
+        Object.keys(row).forEach(k => { lowerKeyMap[headKey(k)] = k; });
         const used = new Set();
         const rec = {};
         Object.entries(IMPORT_HEADER_MAP).forEach(([field, aliases]) => {
             for (const a of aliases) {
-                const realKey = lowerKeyMap[a.toLowerCase()];
+                const realKey = lowerKeyMap[headKey(a)];
                 if (realKey === undefined) continue;
                 const val = row[realKey];
                 if (val === undefined || val === null || String(val).trim() === '') continue;
@@ -3733,7 +3943,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 used.add(realKey);
                 break;
             }
-            aliases.forEach(a => { const rk = lowerKeyMap[a.toLowerCase()]; if (rk !== undefined) used.add(rk); });
+            aliases.forEach(a => { const rk = lowerKeyMap[headKey(a)]; if (rk !== undefined) used.add(rk); });
         });
         // Representation-only normalisation (same as before): Devanagari digits → ASCII for phones/dates/age.
         ['mobile_number', 'family_contact_number'].forEach(f => { if (rec[f]) rec[f] = ePalikaDB.toEnglishDigits(rec[f]).replace(/[^0-9]/g, ''); });
@@ -3746,10 +3956,11 @@ document.addEventListener('DOMContentLoaded', function() {
         if (rec.position_code) rec.position_code = rec.position_code.toUpperCase();
         if (rec.staff_quota === 'स्वीकृत') rec.staff_quota = 'हो';
         if (rec.staff_quota === 'अस्वीकृत') rec.staff_quota = 'होइन';
+        resolveImportWard(rec);
         // Unknown columns are preserved, not discarded.
         const extra = {};
         Object.keys(row).forEach(k => {
-            if (used.has(k) || IMPORT_IGNORED_HEADERS.includes(String(k).trim())) return;
+            if (used.has(k) || IMPORT_IGNORED_HEADERS.includes(headKey(k))) return;
             const val = row[k];
             if (val === undefined || val === null || String(val).trim() === '') return;
             if (/^__EMPTY/.test(k)) return;               // SheetJS placeholder headers
@@ -3781,10 +3992,11 @@ document.addEventListener('DOMContentLoaded', function() {
                             <div class="alert alert-success bg-white border-success d-flex flex-wrap justify-content-between align-items-center gap-3 p-3 mb-3 shadow-sm rounded">
                                 <div>
                                     <h6 class="fw-bold mb-1 font-devanagari text-success">
-                                        <i class="fa-solid fa-circle-info me-2"></i> ३२ वटै विवरणहरू भएको एक्सेल टेम्प्लेट प्रयोग गर्नुहोस्
+                                        <i class="fa-solid fa-circle-info me-2"></i> ३३ वटै विवरणहरू भएको एक्सेल टेम्प्लेट प्रयोग गर्नुहोस्
                                     </h6>
                                     <div class="small text-muted font-devanagari">
-                                        एक्सेल फाइल (.xlsx, .xls) वा CSV (.csv) फाइलमा ३२ वटै स्तम्भहरू (क्र.सं., कोड, नाम, उमेर, लिङ्ग, पद, तह, शाखा, कार्यालय, जन्म मिति, सम्पर्क, आदि) भर्न सक्नुहुन्छ।
+                                        एक्सेल फाइल (.xlsx, .xls) वा CSV (.csv) फाइलमा ३३ वटै स्तम्भहरू (क्र.सं., कोड, नाम, उमेर, लिङ्ग, पद, तह, शाखा, कार्यालय, कार्यरत वडा, जन्म मिति, सम्पर्क, आदि) भर्न सक्नुहुन्छ।
+                                        <br>वडा कार्यालयको कर्मचारी भए मात्र "कार्यरत वडा" भर्नुहोस् (उदा: ३)। ठेगानाको वडा यहाँ नलेख्नुहोस्।
                                     </div>
                                 </div>
                                 <button type="button" class="btn btn-sm btn-outline-success font-devanagari fw-bold" id="btn-download-sample-template">
@@ -3811,13 +4023,13 @@ document.addEventListener('DOMContentLoaded', function() {
                                     </div>
                                     <div class="d-flex align-items-center gap-3">
                                         <div class="form-check form-check-inline mb-0">
-                                            <input class="form-check-input" type="radio" name="import-policy" id="policy-overwrite" value="overwrite" checked>
+                                            <input class="form-check-input" type="radio" name="import-policy" id="policy-overwrite" value="overwrite">
                                             <label class="form-check-label font-devanagari small text-dark" for="policy-overwrite">
                                                 अद्यावधिक (Auto-Update) गर्ने – खाली कोठाले पुरानो मान मेटाउँदैन <span class="badge bg-success-subtle text-success ms-1">सिफारिस</span>
                                             </label>
                                         </div>
                                         <div class="form-check form-check-inline mb-0">
-                                            <input class="form-check-input" type="radio" name="import-policy" id="policy-skip" value="skip">
+                                            <input class="form-check-input" type="radio" name="import-policy" id="policy-skip" value="skip" checked>
                                             <label class="form-check-label font-devanagari small text-dark" for="policy-skip">
                                                 छोड्ने (Skip Duplicate Code)
                                             </label>
@@ -3858,6 +4070,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                                     <th>तह</th>
                                                     <th>शाखा</th>
                                                     <th>कार्यालय</th>
+                                                    <th>वडा</th>
                                                     <th>मोबाईल नं</th>
                                                     <th>स्थिति</th>
                                                 </tr>
@@ -3944,7 +4157,7 @@ document.addEventListener('DOMContentLoaded', function() {
         let mappedRecords = [];
         let lastPolicyPreviewed = null;
 
-        const policyValue = () => (document.querySelector('input[name="import-policy"]:checked')?.value === 'skip' ? 'skip' : 'update');
+        const policyValue = () => (document.querySelector('input[name="import-policy"]:checked')?.value === 'overwrite' ? 'update' : 'skip');
         const createMastersValue = () => { const c = document.getElementById('import-create-masters'); return !!(c && c.checked); };
 
         async function dryRunAll(records) {
@@ -3971,17 +4184,23 @@ document.addEventListener('DOMContentLoaded', function() {
             previewWrapper.classList.remove('d-none');
             previewFileName.textContent = fileName;
             btnImport.disabled = true;
-            tbody.innerHTML = `<tr><td colspan="11" class="text-center text-muted py-3"><i class="fa-solid fa-spinner fa-spin me-1"></i> सर्भरमा जाँच (Dry Run) हुँदैछ...</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="12" class="text-center text-muted py-3"><i class="fa-solid fa-spinner fa-spin me-1"></i> सर्भरमा जाँच (Dry Run) हुँदैछ...</td></tr>`;
 
             mappedRecords = records.map(mapImportRow);
             let result;
             try {
                 result = await dryRunAll(mappedRecords);
             } catch (err) {
-                tbody.innerHTML = `<tr><td colspan="11" class="text-danger py-3">${esc(err.message)}</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="12" class="text-danger py-3">${esc(err.message)}</td></tr>`;
                 return;
             }
             lastPolicyPreviewed = policyValue() + '|' + createMastersValue();
+            // round 4.3: what this preview says travels with every row; the server refuses only the rows that are no longer so
+            result.rows.forEach(r => {
+                const rec = mappedRecords[r.row - 1]; if (!rec) return;
+                if (r.action !== 'update') rec.expected_new = true;
+                else if (r.updated_at !== undefined) rec.expected_updated_at = r.updated_at;
+            });
             const s = result.summary;
             const statusBadge = r => {
                 if (r.action === 'new') return '<span class="badge bg-success-subtle text-success border border-success">नयाँ थपिने (New)</span>';
@@ -4004,6 +4223,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         <td>${esc(rec.level_name || '-')}</td>
                         <td>${esc(rec.department_name || '-')}</td>
                         <td>${esc(rec.office_name || '-')}</td>
+                        <td>${esc(rec.ward_text || '-')}${rec.ward_error ? `<div class="small text-danger">${esc(rec.ward_error)}</div>` : ''}</td>
                         <td class="font-monospace">${esc(rec.mobile_number || '-')}</td>
                         <td>${statusBadge(r)}${(r.warnings || []).length ? `<div class="small text-muted">${esc(r.warnings.join(' | '))}</div>` : ''}</td>
                     </tr>`;
@@ -4052,15 +4272,18 @@ document.addEventListener('DOMContentLoaded', function() {
                     mount.innerHTML = '';
                 } else {
                     document.getElementById('preview-table-body').innerHTML = errors.slice(0, 100).map(r =>
-                        `<tr class="table-danger"><td>${esc(r.row)}</td><td>${esc(r.code || '')}</td><td colspan="9">${esc((r.errors || []).join(' | '))}</td></tr>`).join('');
+                        `<tr class="table-danger"><td>${esc(r.row)}</td><td>${esc(r.code || '')}</td><td colspan="10">${esc((r.errors || []).join(' | '))}</td></tr>`).join('');
                     btn.innerHTML = 'सम्पन्न – माथि त्रुटि भएका पङ्क्ति हेर्नुहोस्';
                 }
                 renderEmployeesTab();
             } catch (err) {
                 // Nothing is pretended: report exactly how far the server confirmed the import.
-                showToast(`इम्पोर्ट अधुरो रोकियो: ${err.message} – पहिलो ${committed} पङ्क्ति सर्भरमा पुष्टि भए; बाँकी ${mappedRecords.length - committed} सुरक्षित भएनन्। पुनः प्रयास गर्दा 'छोड्ने' नीति प्रयोग गर्नुहोस्।`, 'error');
+// W-4: when the server says how many rows of this part it stored, its own sentence is shown; ours would say that none were
+                if (err.data && err.data.stored > 0) showToast(`इम्पोर्ट अधुरो रोकियो: ${committed ? `पहिलो ${committed} पङ्क्ति पुष्टि भए। त्यसपछिको भागमा: ` : ''}${err.message}`, 'error');
+                else showToast(`इम्पोर्ट अधुरो रोकियो: ${err.message} – पहिलो ${committed} पङ्क्ति सर्भरमा पुष्टि भए; बाँकी ${mappedRecords.length - committed} सुरक्षित भएनन्। पुनः प्रयास गर्दा 'छोड्ने' नीति प्रयोग गर्नुहोस्।`, 'error');
                 btn.disabled = false;
                 btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-up me-1"></i> पुनः प्रयास गर्नुहोस्';
+                lastPolicyPreviewed = null;   // round 4.3: rows already stored have a new version; the next click checks the file again first
                 renderEmployeesTab();
             }
         });
@@ -4173,6 +4396,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 "शैक्षिक योग्यता": "स्नातकोत्तर",
                 "शाखा": "प्रशासन तथा आन्तरिक नियन्त्रण",
                 "कार्यालय": "नगर कार्यपालिकाको कार्यालय",
+                "कार्यरत वडा": "",
                 "स्थायी/करार": "स्थायी",
                 "सेवाको किसिम": "निजामती",
                 "दरबन्दी": "हो",
@@ -4206,7 +4430,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 "समूह": "सिभिल",
                 "शैक्षिक योग्यता": "डिप्लोमा",
                 "शाखा": "पूर्वाधार विकास तथा प्राविधिक शाखा",
-                "कार्यालय": "नगर कार्यपालिकाको कार्यालय",
+                "कार्यालय": "वडा कार्यालय",
+                "कार्यरत वडा": "३",
                 "स्थायी/करार": "स्थायी",
                 "सेवाको किसिम": "स्थानीय तह",
                 "दरबन्दी": "हो",

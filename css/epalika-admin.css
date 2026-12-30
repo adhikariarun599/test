@@ -564,12 +564,16 @@ body {
 
 .table-gov {
     width: 100%;
-    min-width: 3200px;
     border-collapse: separate;
     border-spacing: 0;
     background: #fff;
     font-size: 0.86rem;
     white-space: nowrap;
+}
+
+/* Employee list only: 32 columns */
+.table-gov-wide {
+    min-width: 3200px;
 }
 
 .table-gov th {

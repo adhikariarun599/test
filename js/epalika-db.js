@@ -206,6 +206,11 @@ const ePalikaDB = (function () {
         return data;
     }
 
+    /** Round 4.3: the version of the record the user saw, for the address of a removal. undefined = the server gave none (older Worker): nothing is sent. */
+    function seen(name, version, first) {
+        return version === undefined ? '' : (first ? '?' : '&') + name + '=' + encodeURIComponent(version === null ? '' : version);
+    }
+
     function qs(params) {
         const parts = [];
         Object.keys(params || {}).forEach(k => {
@@ -368,15 +373,15 @@ const ePalikaDB = (function () {
             const id = body.id; delete body.id;
             return id ? this.updateEmployee(id, body) : this.createEmployee(body);
         },
-        deleteEmployee: async function (id, reason) {
-            return request('DELETE', '/api/employees/' + encodeURIComponent(id) + qs({ reason: reason || 'अन्य' }));
+        deleteEmployee: async function (id, reason, version) {
+            return request('DELETE', '/api/employees/' + encodeURIComponent(id) + qs({ reason: reason || 'अन्य' }) + seen('expected_updated_at', version, false));
         },
         importEmployees: async function (records, options) {
             const o = options || {};
             return request('POST', '/api/employees/import', {
                 records, policy: o.policy === 'update' ? 'update' : 'skip', dry_run: !!o.dryRun,
                 create_missing_masters: !!o.createMissingMasters, auto_code: o.autoCode !== false,
-                row_offset: o.rowOffset || 0
+                row_offset: o.rowOffset || 0, with_versions: !!o.dryRun
             }, { timeout: 120000 });
         },
         /** Downloads the CSV produced (and audited) by the server. */
@@ -399,8 +404,8 @@ const ePalikaDB = (function () {
             await refreshWards();
             return r;
         },
-        deleteWard: async function (id) {
-            const r = await request('DELETE', '/api/wards/' + encodeURIComponent(id));
+        deleteWard: async function (id, version) {
+            const r = await request('DELETE', '/api/wards/' + encodeURIComponent(id) + seen('expected_updated_at', version, true));
             await refreshWards();
             return r;
         },
@@ -417,8 +422,8 @@ const ePalikaDB = (function () {
                 ? request('PUT', '/api/institutions/' + encodeURIComponent(category) + '/' + encodeURIComponent(id), body)
                 : request('POST', '/api/institutions/' + encodeURIComponent(category), body);
         },
-        deleteInstitution: async function (category, id) {
-            return request('DELETE', '/api/institutions/' + encodeURIComponent(category) + '/' + encodeURIComponent(id));
+        deleteInstitution: async function (category, id, version) {
+            return request('DELETE', '/api/institutions/' + encodeURIComponent(category) + '/' + encodeURIComponent(id) + seen('expected_updated_at', version, true));
         },
 
         // ---------- masters ----------
@@ -429,13 +434,18 @@ const ePalikaDB = (function () {
             await refreshMasters();
             return r;
         },
+        reactivateMasterItem: async function (type, id) {
+            const r = await request('POST', '/api/masters/' + encodeURIComponent(type) + '/' + encodeURIComponent(id) + '/reactivate', {});
+            await refreshMasters();
+            return r;
+        },
         renameMasterItem: async function (type, id, name) {
             const r = await request('PUT', '/api/masters/' + encodeURIComponent(type) + '/' + encodeURIComponent(id), { name_ne: name });
             await refreshMasters();
             return r;
         },
-        deleteMasterItem: async function (type, id) {
-            const r = await request('DELETE', '/api/masters/' + encodeURIComponent(type) + '/' + encodeURIComponent(id));
+        deleteMasterItem: async function (type, id, shownName) {
+            const r = await request('DELETE', '/api/masters/' + encodeURIComponent(type) + '/' + encodeURIComponent(id) + seen('expected_name_ne', shownName, true));
             await refreshMasters();
             return r;
         },
@@ -452,7 +462,7 @@ const ePalikaDB = (function () {
         resetUserPassword: async function (id, newPassword) {
             return request('POST', '/api/admin-users/' + encodeURIComponent(id) + '/reset-password', { new_password: newPassword });
         },
-        deleteUser: async function (id) { return request('DELETE', '/api/admin-users/' + encodeURIComponent(id)); },
+        deleteUser: async function (id, version) { return request('DELETE', '/api/admin-users/' + encodeURIComponent(id) + seen('expected_version', version, true)); },
 
         // ---------- audit ----------
         getAuditLogs: async function (params) { return request('GET', '/api/audit-logs' + qs(params || {})); },
@@ -470,14 +480,14 @@ const ePalikaDB = (function () {
         createNotice: async function (data) { return request('POST', '/api/notices', data); },
         updateNotice: async function (id, data) { return request('PUT', '/api/notices/' + encodeURIComponent(id), data); },
         /** Deactivates (status 0). Notices are never permanently deleted. */
-        deactivateNotice: async function (id) { return request('DELETE', '/api/notices/' + encodeURIComponent(id)); },
+        deactivateNotice: async function (id, version) { return request('DELETE', '/api/notices/' + encodeURIComponent(id) + seen('expected_version', version, true)); },
 
         // ---------------- Phase 3: site settings ----------------
         getPublicSettings: async function () { return (await request('GET', '/api/site-settings', undefined, { anonymous: true })).settings || {}; },
         getAllSettings: async function () { return (await request('GET', '/api/site-settings/all')).items || []; },
-        updateSetting: async function (key, value) {
+        updateSetting: async function (key, value, version) {
             if (!/^[a-z][a-z0-9_]{1,63}$/.test(String(key))) throw new ApiError('सेटिङ key अमान्य छ।', 400, {});
-            return request('PUT', '/api/site-settings/' + encodeURIComponent(key), { value: value });
+            return request('PUT', '/api/site-settings/' + encodeURIComponent(key), version === undefined ? { value: value } : { value: value, expected_updated_at: version === null ? '' : version });
         },
 
         // ---------------- Phase 3: employee photos ----------------
