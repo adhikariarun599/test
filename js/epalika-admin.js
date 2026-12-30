@@ -19,6 +19,8 @@
             .replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/`/g, '&#96;');
     }
     const errMsg = e => (e && e.message) || 'त्रुटि भयो।';
+    const isStale = e => !!e && e.status === 409 && !!e.data && e.data.code === 'STALE_RECORD';   // round 4.3: someone else changed the record meanwhile
+    const versionOf = x => (x && x.version !== undefined ? { expected_version: x.version } : {});  // an older Worker gives none
     const errFields = e => (e && e.data && e.data.errors && typeof e.data.errors === 'object') ? e.data.errors : {};
     const HTML_TAG_RE = /<\s*\/?\s*[A-Za-z!?]/;
     const DATE_RE = /^[0-9०-९]{4}-[0-9०-९]{1,2}-[0-9०-९]{1,2}$/;
@@ -181,11 +183,14 @@
         if (act === 'deactivate' && !window.confirm('यो सूचना निष्क्रिय गर्ने? (स्थायी रूपमा मेटिँदैन, पछि फेरि सक्रिय गर्न सकिन्छ)')) return;
         btn.disabled = true;
         try {
-            if (act === 'deactivate') await DB().deactivateNotice(id);
-            if (act === 'activate') await DB().updateNotice(id, { status: 1 });
+            if (act === 'deactivate') await DB().deactivateNotice(id, item ? item.version : undefined);
+            if (act === 'activate') await DB().updateNotice(id, { status: 1, ...versionOf(item) });
             toast(opts, act === 'deactivate' ? 'सूचना निष्क्रिय गरियो।' : 'सूचना सक्रिय गरियो।', 'success');
             await loadNotices(container, opts);
-        } catch (e) { toast(opts, errMsg(e), 'error'); btn.disabled = false; }
+        } catch (e) {
+            toast(opts, errMsg(e), 'error'); btn.disabled = false;
+            if (isStale(e)) await loadNotices(container, opts);      // shows the notice as it is now; nothing is repeated by itself
+        }
     }
 
     function openNoticeForm(container, item, opts) {
@@ -238,6 +243,34 @@
         return `${cal}:${value}`;
     }
 
+    const NOTICE_LABELS = { title_ne: 'शीर्षक', title_en: 'Title', category: 'वर्ग', content_ne: 'विवरण', content_en: 'Content', image: 'तस्बिर', file_url: 'फाइल', published_date: 'प्रकाशित मिति', expiry_date: 'समाप्ति मिति', status: 'स्थिति' };
+    /**
+     * Round 4.3, the rule of the other forms: someone saved this notice meanwhile. Other fields changed: saved again on the new version, both changes stay.
+     * The same field changed: nothing is written, the form keeps the user's text and shows the other value; saving again is then a deliberate choice.
+     */
+    async function updateNoticeChecked(form, item, body) {
+        for (let attempt = 0; ; attempt++) {
+            try { return await DB().updateNotice(item.id, { ...body, ...versionOf(item) }); }
+            catch (e) {
+                if (!isStale(e)) throw e;
+                const now = await DB().getNotice(item.id, true);
+                if (!now) throw e;
+                const text = v => String(v ?? ''), typed = k => { const m = /^(BS|AD):(.*)$/.exec(text(body[k])); return m ? m[2] === text(now[`${k}_${m[1].toLowerCase()}`]) : false; };
+                const clash = Object.keys(body).filter(k => text(now[k]) !== text(item[k]) && text(now[k]) !== text(body[k]) && !typed(k));
+                for (const k of ['title_ne', 'title_en', 'category', 'content_ne', 'content_en', 'image', 'file_url']) {   // fields the user did not touch follow the stored notice
+                    const el = form.querySelector('#adm-n-' + k); if (el && !(k in body)) el.value = text(now[k]);
+                }
+                if (!('status' in body)) form.querySelector('#adm-n-status').value = String(Number(now.status ?? 1));
+                Object.assign(item, now);
+                if (!clash.length && attempt < 2) continue;
+                const shown = k => (k === 'status' ? (Number(now.status) === 1 ? 'सक्रिय' : 'निष्क्रिय') : (now[`${k}_bs`] || text(now[k]) || 'खाली'));
+                const errors = Object.fromEntries(clash.map(k => [k, `अर्को प्रयोगकर्ताले यसबीच यहाँ "${shown(k)}" राख्नुभयो।`]));
+                const err = new Error('अर्को प्रयोगकर्ताले यही सूचना परिवर्तन गर्नुभयो; केही सुरक्षित भएको छैन। ' + (clash.length ? `जाँच्नुहोस्: ${clash.map(k => NOTICE_LABELS[k] + (k === 'status' ? ` (अहिले ${shown(k)})` : '')).join(', ')}। ` : '') + 'आफ्नै मान राख्ने भए फेरि सुरक्षित गर्नुहोस्।');
+                err.data = { errors }; throw err;
+            }
+        }
+    }
+
     async function saveNotice(container, item, opts) {
         const form = container.querySelector('#adm-notice-form');
         const btn = form.querySelector('#adm-n-save');
@@ -264,7 +297,7 @@
         if (isEdit && !Object.keys(body).length) { toast(opts, 'कुनै परिवर्तन छैन।', 'info'); return; }
         btn.disabled = true; btn.setAttribute('aria-busy', 'true');
         try {
-            if (isEdit) await DB().updateNotice(item.id, body); else await DB().createNotice(body);
+            if (isEdit) await updateNoticeChecked(form, item, body); else await DB().createNotice(body);
             toast(opts, isEdit ? 'सूचना अद्यावधिक भयो।' : 'सूचना थपियो।', 'success');
             const wrap = container.querySelector('#adm-notice-form-wrap'); wrap.classList.add('d-none'); wrap.innerHTML = '';
             await loadNotices(container, opts);
@@ -300,7 +333,7 @@
         body.innerHTML = groups.filter(g => g[1].length).map(([title, rows]) => `
             <div class="card mb-3"><div class="card-header fw-bold small">${esc(title)}</div>
             <ul class="list-group list-group-flush">${rows.map(settingRow).join('')}</ul></div>`).join('');
-        body.querySelectorAll('[data-setting-save]').forEach(b => b.addEventListener('click', () => saveSetting(body, b.getAttribute('data-setting-save'), opts, b)));
+        body.querySelectorAll('[data-setting-save]').forEach(b => b.addEventListener('click', () => saveSetting(body, b.getAttribute('data-setting-save'), opts, b, items.find(i => i.key === b.getAttribute('data-setting-save')) || {})));
         body.querySelectorAll('[data-setting-input]').forEach(inp => inp.addEventListener('input', () => {
             const b = body.querySelector(`[data-setting-save="${inp.getAttribute('data-setting-input')}"]`); if (b) b.disabled = false;
         }));
@@ -325,7 +358,7 @@
                 <div class="col-3 col-md-2 d-grid">${ro ? '<span class="small text-muted text-center" title="परिवर्तन गर्ने अनुमति छैन">🔒</span>' : `<button type="button" class="btn btn-sm btn-primary" data-setting-save="${esc(s.key)}" disabled>सेभ</button>`}</div>
             </div></li>`;
     }
-    async function saveSetting(body, key, opts, btn) {
+    async function saveSetting(body, key, opts, btn, item) {
         const inp = body.querySelector(`[data-setting-input="${key}"]`);
         const err = body.querySelector(`#adm-s-${key}-err`);
         if (err) err.textContent = '';
@@ -339,12 +372,22 @@
         }
         btn.disabled = true; btn.setAttribute('aria-busy', 'true');
         try {
-            await DB().updateSetting(key, value);
+            const saved = await DB().updateSetting(key, value, item.updated_at);
+            item.updated_at = saved ? saved.updated_at : undefined;      // round 4.3: the version for the next save; an older Worker gives none
             toast(opts, 'सेटिङ अद्यावधिक भयो।', 'success');
             const lbl = inp.type === 'checkbox' ? body.querySelector(`label[for="${inp.id}"]`) : null;
             if (lbl) lbl.textContent = value === '1' ? 'हो' : 'होइन';
         } catch (e) {
-            const f = errFields(e); if (err) err.textContent = f.value || errMsg(e);
+            const f = errFields(e); let msg = f.value || errMsg(e);
+            if (isStale(e)) {                                            // round 4.3: the text of the user stays, the other value is shown
+                const now = await DB().getAllSettings().then(l => l.find(i => i.key === key), () => null);
+                if (now) {
+                    item.updated_at = now.updated_at;
+                    const v = item.type === 'bool' ? (String(now.value) === '1' ? 'हो' : 'होइन') : (now.value || 'खाली');
+                    msg = `अर्को प्रयोगकर्ताले यसबीच यहाँ "${v}" राख्नुभयो; केही सुरक्षित भएको छैन। आफ्नै मान राख्ने भए फेरि सुरक्षित गर्नुहोस्।`;
+                }
+            }
+            if (err) err.textContent = msg;
             btn.disabled = false;
         } finally { btn.setAttribute('aria-busy', 'false'); }
     }
