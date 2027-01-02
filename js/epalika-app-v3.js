@@ -1908,7 +1908,8 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-label fw-bold small text-dark font-devanagari">
                                         रेकर्ड मेट्नुपर्ने कारण:
                                     </label>
-                                    <select id="modal-delete-reason" class="form-select fw-bold">
+                                    <select id="modal-delete-reason" class="form-select fw-bold" required>
+                                        <option value="">-- कारण छान्नुहोस् --</option>
                                         <option value="सरुवा">सरुवा (Transfer)</option>
                                         <option value="अवकाश">अवकाश (Retirement)</option>
                                         <option value="सेवा समाप्त">सेवा समाप्त (Service Terminated / Resignation)</option>
@@ -1943,6 +1944,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 alert(`त्रुटि: तपाईंले प्रविष्ट गरेको कोड '${enteredCode}' र कर्मचारीको कोड '${esc(emp.employee_code)}' मिलेन। कृपया सही कोड टाइप गर्नुहोस्।`);
                 return;
             }
+
+            if (!reason) { showToast('मेटाउने कारण छान्नुहोस्। केही मेटाइएको छैन।', 'error'); return; }   // round 4.4
 
             const btnDel = document.getElementById('btn-confirm-emp-delete');
             if (btnDel.disabled) return;
@@ -2569,6 +2572,12 @@ document.addEventListener('DOMContentLoaded', function() {
             showToast('पुरानो LocalStorage डाटाको ब्याकअप डाउनलोड भयो (Browser को डाटा परिवर्तन गरिएको छैन)।', 'success');
         });
 
+        /** Round 4.4: the server keeps UTC; the list shows Nepal time (UTC+5:45). Text that is not a full date and time is shown as it is. */
+        const nepalTime = v => {
+            const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?$/.exec(String(v ?? ''));
+            const t = m ? Date.parse(`${m[1]}T${m[2]}Z`) : NaN;
+            return Number.isNaN(t) ? String(v ?? '') : new Date(t + 345 * 60000).toISOString().slice(0, 19).replace('T', ' ');
+        };
         const btnAudit = document.getElementById('btn-load-audit-logs');
         if (btnAudit) btnAudit.addEventListener('click', async () => {
             const box = document.getElementById('audit-log-body');
@@ -2576,7 +2585,7 @@ document.addEventListener('DOMContentLoaded', function() {
             try {
                 const r = await ePalikaDB.getAuditLogs({ limit: 100 });
                 box.innerHTML = `<table class="table-gov"><thead><tr><th>मिति/समय</th><th>प्रयोगकर्ता</th><th>कार्य</th><th>मोड्युल</th><th>विवरण</th><th>IP</th></tr></thead><tbody>
-                    ${(r.items || []).map(l => `<tr><td class="font-monospace small">${esc(l.created_at)}</td><td>${esc(l.username || '-')}</td><td><span class="badge bg-light text-dark border">${esc(l.action)}</span></td><td>${esc(l.module)}</td><td class="small">${esc(l.details)}</td><td class="font-monospace small">${esc(l.ip || '')}</td></tr>`).join('')}
+                    ${(r.items || []).map(l => `<tr><td class="font-monospace small" title="नेपाल समय (UTC: ${esc(l.created_at)})">${esc(nepalTime(l.created_at))}</td><td>${esc(l.username || '-')}</td><td><span class="badge bg-light text-dark border">${esc(l.action)}</span></td><td>${esc(l.module)}</td><td class="small">${esc(l.details)}</td><td class="font-monospace small">${esc(l.ip || '')}</td></tr>`).join('')}
                     </tbody></table>`;
             } catch (err) {
                 box.innerHTML = `<div class="p-3 text-danger small">${esc(err.message)}</div>`;
@@ -2875,7 +2884,13 @@ document.addEventListener('DOMContentLoaded', function() {
         mount.querySelectorAll('[data-close-cred]').forEach(b => b.addEventListener('click', () => { mount.innerHTML = ''; }));
         const copy = document.getElementById('btn-copy-cred');
         if (copy) copy.addEventListener('click', () => {
-            if (navigator.clipboard) navigator.clipboard.writeText(pass).then(() => showToast('पासवर्ड Copy भयो।', 'success'), () => {});
+            const failed = () => {                                       // round 4.4: say so, and mark the password for copying by hand
+                const box = document.getElementById('cred-once-pass');
+                if (box) window.getSelection().selectAllChildren(box);
+                showToast('पासवर्ड Copy भएन। चिन्ह लगाइएको पासवर्ड Ctrl+C थिचेर वा हातले टिप्नुहोस्।', 'error');
+            };
+            if (!navigator.clipboard) { failed(); return; }
+            navigator.clipboard.writeText(pass).then(() => showToast('पासवर्ड Copy भयो।', 'success'), failed);
         });
     }
     function showPasswordSMSModal() {
